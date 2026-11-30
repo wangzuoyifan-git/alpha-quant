@@ -1,7 +1,8 @@
 # Alpha量化 — 项目总览
 
 > 所有 Session 的共同基础参考。专项内容见各模块文档。
-> 最后更新：2026-11-19（每日更新可靠性：Tushare 空结果重试/报错、目标交易日启动快照 `TARGET_TRADE_DATE`、flock 等待、收尾覆盖率校验、`repair-kline` 强制刷新；A股 16:00 前启动只更新上一交易日，当日由下一次运行补；Windows + Python 3.13 兼容性适配，详见 README「快速开始」）
+> 最后更新：2026-11-30（新增 `intraday/` 盘中实时分析命令族：A股/港股开盘半小时量能与历史比对、板块封单率/开盘率、实时K线与资金流，全部走免鉴权公开接口；设计口径见 `docs/intraday.md`，用法见 README）
+> 2026-11-19（每日更新可靠性：Tushare 空结果重试/报错、目标交易日启动快照 `TARGET_TRADE_DATE`、flock 等待、收尾覆盖率校验、`repair-kline` 强制刷新；A股 16:00 前启动只更新上一交易日，当日由下一次运行补；Windows + Python 3.13 兼容性适配，详见 README「快速开始」）
 > 2026-11-11（数据修复：ETF `fund_adj` 后复权（消除份额折算断层）+ `repair-etf-adj`；港股指数 HSI/HSCEI/HSTECH 接入（`update-hk` 自动包含）+ `update-hk-index`；主要宽基指数 PE/PB 回填 + `update-index-valuation`；Tushare 资金流无权限时 AKShare/东财 fallback + `repair-moneyflow-ak`）
 > 2026-10-28（回测体系 P0/P1 收口：next-open/涨跌停/T+1/印花税/整手/停牌残留行；as-of 财务与资金流；TTM ROE；`backtest --fast` / `portfolio-backtest` / `walkforward` / `platform-check`；修复后四腿组合 +57.8%/回撤-13.8%/Sharpe1.38，详见 `docs/optimization_progress.md`）
 > 2026-10-27（策略研究：多轮回测综合出最终四腿组合，新增低波动质量趋势策略 `quality_trend`；全区间 +60.3%/回撤-13.5%/Sharpe1.45，详见 `docs/strategy_research.md`）
@@ -86,7 +87,7 @@
 ```
 ┌─────────────────────────────────────────────────────────┐
 │                    应用层 / CLI                          │
-│              main.py（argparse 分发，47个子命令）         │
+│              main.py（argparse 分发，53个子命令）         │
 │              web/（Flask 看板）                          │
 └──────────────────────┬──────────────────────────────────┘
                        │
@@ -216,6 +217,16 @@ alpha量化/
 ├── .env.example
 │
 ├── config/settings.py           # 全局配置
+│
+├── intraday/                    # 盘中实时分析（只读公开接口 + SQLite 快照）
+│   ├── session.py               # 交易时段/市场状态/交易日历
+│   ├── sources.py               # 腾讯/东财公开接口统一通道
+│   ├── history.py               # 快照库持久化
+│   ├── open_volume.py           # 开盘半小时量能与历史分位
+│   ├── sector.py                # 板块封单率/开盘率
+│   ├── realtime.py              # 实时K线与资金流
+│   ├── report.py / cli.py       # 渲染 / 子命令编排
+│   └── 设计口径见 docs/intraday.md
 │
 ├── chan/                        # 缠论结构分析（纯计算层，无 IO/策略依赖）
 │   ├── engine.py                # ChanEngine.analyze(df, level) -> ChanResult
@@ -368,6 +379,7 @@ chore:    构建/依赖/配置等杂项
 | `docs/requirements.md` | 需求详细分解：Phase 1 功能需求、验收标准、架构兼容性约束 |
 | `docs/traceability.md` | 需求与测试追溯矩阵：需求编号↔测试用例双向映射、覆盖缺口分析 |
 | `docs/data.md` | 数据层：各域结构、store/downloader 接口、数据源、待办缺口 |
+| `docs/intraday.md` | **盘中实时分析**：命令族设计、公开接口清单、三项指标口径、SQLite 表结构、踩坑与验证方法 |
 | `docs/strategy.md` | 策略层：BaseStrategy 接口、内置策略、开发指南 |
 | `docs/position_management.md` | 持仓管理：出场框架设计、仓位管理、分级操作表、回测改造 |
 | `docs/agent.md` | Agent 层：架构设计、Tool Layer 规范、LLM 接入、阶段规划 |

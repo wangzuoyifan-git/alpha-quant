@@ -1,7 +1,8 @@
 # Alpha量化 — 数据层文档
 
 > 数据层接口、各域结构、数据源说明、待办缺口。
-> 最后更新：2026-11-19（每日更新可靠性：Tushare HTTP 非 2xx 静默空表防护（`call_nonempty` 重试/报错）；目标交易日启动快照 `TARGET_TRADE_DATE`（16:00 前只更新上一交易日，整轮不中途切换）；`update_daily.sh` flock 等待、预检与收尾覆盖率校验；`repair-kline` 强制覆盖修复异常 K 线）
+> 最后更新：2026-11-30（数据源表新增 `intraday` 免鉴权公开行情通道；分钟K线待办区分「盘中只读已实现」与「历史分钟线入库未实现」；详见 `docs/intraday.md`）
+> 2026-11-19（每日更新可靠性：Tushare HTTP 非 2xx 静默空表防护（`call_nonempty` 重试/报错）；目标交易日启动快照 `TARGET_TRADE_DATE`（16:00 前只更新上一交易日，整轮不中途切换）；`update_daily.sh` flock 等待、预检与收尾覆盖率校验；`repair-kline` 强制覆盖修复异常 K 线）
 > 2026-11-11（ETF `fund_adj` 后复权 + `repair-etf-adj`；港股指数 HSI/HSCEI/HSTECH 接入；主要宽基指数 PE/PB 回填；Tushare 资金流无权限时 AKShare/东财 fallback）
 > 2026-10-10（moneyflow `stock`/`margin` 每日增量改按 `trade_date` 批量一次取全市场，请求数 ~1.1 万→每交易日 2 次；events E2 全市场改按日期批量（减持按月/回购按周/质押逐日探测 `end_date`/分红按交易日），~2.2 万次→百余次、约 1.5h→1~2min，逐只 `--codes` 保留；港股资金流加最小间隔限速+连续失败熔断+失败穿透 `_check_bulk_result`；`update_daily.sh` 港股跳过窗口改为仅盘中 09:30–16:15、跳过计入汇总并以退出码 1 结束）
 > 2026-09-29（events E2 新增回购 `buyback`（Tushare `repurchase`）；moneyflow 域资金主体数据 `top_inst`/`block_trade`/`hk_hold`）
@@ -558,6 +559,7 @@ fetcher.get_financial(code) -> DataFrame
 | **Tushare Pro（主）** | K线日线（stock/index/ETF）/ fundamental / moneyflow / meta（申万SW2021）/ 港股证券列表 `hk_basic` / macro 社融 `sf_month` | 已付费，积分充足；单接口超时20s；需配置 `TUSHARE_TOKEN`；`hk_daily` 限频 1次/小时 |
 | BaoStock（备） | K线降级备用（无 token 时自动切换）；历史基线保留在 `data/market_baostock/` | 免费，连接偶尔不稳定 |
 | AKShare | ETF行情（辅）/ macro（CPI/PPI、汇率、VIX/标普/恒生等；DXY 走东财直连、WTI 走新浪外盘）/ northbound / **港股 K 线 `stock_hk_daily`（Sina）与港股通成分列表 `stock_hk_ggt_components_em`** | 免费，东财接口有限流/偶发连接不稳 |
+| **腾讯 / 东财公开行情接口**（盘中，`intraday/`） | 实时快照、分时、分钟 K 线、资金流、涨停/炸板池、板块成分；只读，不写 `data/market/**` | 免费、免鉴权、无 Level-2；分钟 K 线回溯约 31 个交易日（靠本地 SQLite 累积）；资金流/封单为行情商推算口径；详见 `docs/intraday.md` |
 
 ---
 
@@ -571,7 +573,7 @@ moneyflow 域 `stock` / `margin` / `top_list` / `top_inst` / `block_trade` / `hk
 
 | 数据 | 域 | 接口 | 优先级 | 说明 |
 |---|---|---|---|---|
-| 分钟K线 | tushare/mins | Tushare `stk_mins` | P2 | 日内策略基础；日线体系稳定后再接入 |
+| 分钟K线（落日线库） | tushare/mins | Tushare `stk_mins` | P2 | 日内回测所需的**历史分钟线入库**仍未实现；盘中实时分钟 K 线已由 `intraday` 经东财公开接口**只读**获取（不写 `data/market`），见 `docs/intraday.md` |
 | 十大流通股东 | tushare/holders | Tushare `top10_floatholders` | P2 | 季频，机构持仓变化 |
 | 股东人数 | tushare/holders | Tushare `stk_holdernumber` | P2 | 筹码集中度判断 |
 | E3 突发事件自动识别（D8c） | events/market_shock | Phase 2 新闻 API + LLM | P2 | Phase 1 结构已建，内容人工补录 |

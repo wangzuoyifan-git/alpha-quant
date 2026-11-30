@@ -1,7 +1,8 @@
 # Alpha量化 — 运维手册
 
 > CLI 速查、定时脚本、环境变量配置、Git 规范。
-> 最后更新：2026-11-19（补充 Windows / WSL 双环境虚拟环境激活方式与 Python ≥3.12 要求）
+> 最后更新：2026-11-30（新增 `intraday` 命令族速查、盘中环境变量、10:05 量能快照定时任务与 `.gitignore` 说明；口径见 `docs/intraday.md`）
+> 2026-11-19（补充 Windows / WSL 双环境虚拟环境激活方式与 Python ≥3.12 要求）
 > 历史：2026-06-21（L2行业评分升级到申万L2/131个细分行业；ETF独立三维评分体系 etf_agent+etf_config.json；portfolio 新增 theme_etf 出场路径；L3联动强势主题ETF补入选股池）
 >
 > **项目基础信息见 `docs/project.md`**
@@ -22,6 +23,10 @@ cp .env.example .env
 ```bash
 # 数据源
 TUSHARE_TOKEN=        # Tushare Pro Token（已付费，必填）
+
+# 盘中实时分析 intraday（可选；不填则用 config/settings.py 默认值，无需 Token）
+INTRADAY_TIMEOUT=8    # 单次公开接口请求超时（秒）
+INTRADAY_RETRY=2      # 失败重试次数
 
 # 推送渠道（至少配置一个）
 WECOM_WEBHOOK=        # 企业微信机器人 Webhook
@@ -445,6 +450,25 @@ python3 main.py data-status                       # 各域数据新鲜度 + 后�
 输出：各域最新日期/距今天数/状态（✓≤3天 / ⚠4~14天 / ✗>14天）  
 若有后台 update/update-moneyflow 进程在跑，顶部实时显示其日志最后一行（含进度条）
 
+### 盘中实时分析（intraday）
+
+独立于日线库、免鉴权、只读；输出带数据截止时点与来源。
+
+```bash
+python3 main.py intraday status                   # 通道自检 + 市场状态（首次先跑）
+python3 main.py intraday openvol                  # A股 + 港股开盘半小时量能 vs 历史（分别输出）
+python3 main.py intraday openvol --market hk --days 30 --json
+python3 main.py intraday openvol --date 2026-11-27 --no-snapshot   # 历史回放，不落库
+python3 main.py intraday boards --query 半导体    # 查东财板块代码
+python3 main.py intraday sector --board BK1036 --days 20
+python3 main.py intraday realtime --code 600519 --period m5 --bars 20
+python3 main.py intraday realtime --code 000001 --index              # 上证综指（指数需显式指定）
+python3 main.py intraday snapshot                 # 10:05 后跑，累积历史基线
+```
+
+> `snapshot` 在 10:00 前拒绝写入当日，避免污染历史基线；目前**未接入** `main.py schedule`，
+> 需手动或由外部定时任务每天 10:05 调用。口径、局限与双源验证方法见 `docs/intraday.md`。
+
 ### 服务
 
 ```bash
@@ -472,6 +496,17 @@ python3 -m tools.data_quality_audit --limit 200                 # 数据质量�
 ## 三、定时脚本
 
 脚本位于 `scripts/`，需先激活虚拟环境。
+
+### 盘中量能快照（交易日 10:05，建议）
+
+把当日开盘半小时量能曲线累积进 `data/intraday/history.db`，突破东财分钟 K 线约 31 个交易日的回溯上限。**必须在 10:00 之后运行**（10:00 前 `snapshot` 会拒绝写入当日，避免污染基线）。目前尚未接入 `main.py schedule`，需手动或外部定时任务：
+
+```bash
+# Linux/WSL crontab（节假日会回放最近交易日，写入幂等）
+5 10 * * 1-5 cd /path/to/alpha-quant && venv/bin/python3 main.py intraday snapshot >> logs/intraday.log 2>&1
+```
+
+Windows 用任务计划程序调用 `.venv\Scripts\python.exe main.py intraday snapshot`。
 
 ### 每日（收盘后，建议 17:30）
 
@@ -593,6 +628,7 @@ git commit -m "docs: 更新策略层文档，补充 ETF 动量策略说明"
 
 ```
 data/market/
+data/intraday/          # intraday 快照库 history.db（运行时累积）
 data/kline/
 data/fundamental/
 data/meta/
