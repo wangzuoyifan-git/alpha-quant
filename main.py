@@ -2661,6 +2661,14 @@ if __name__ == "__main__":
   python main.py cancel <order_id>             # 取消指令单
   python main.py web                           # 启动Web看板
   python main.py schedule                      # 启动定时任务（自动更新+扫描）
+  python main.py intraday status                # 盘中数据通道自检
+  python main.py intraday openvol               # A股+港股开盘半小时成交量 vs 历史
+  python main.py intraday openvol --market hk --days 30
+  python main.py intraday sector --name 半导体  # 板块封单率/开盘率 vs 历史
+  python main.py intraday sector --board BK0447 --date 2026-11-27
+  python main.py intraday realtime --code 600519 --period m5 --bars 20
+  python main.py intraday realtime --code 00700 --market hk --json
+  python main.py intraday snapshot             # 采集当日量能曲线入库
         """,
     )
     sub = parser.add_subparsers(dest="command")
@@ -3096,6 +3104,49 @@ if __name__ == "__main__":
     p_ps.add_argument("--stop", type=float, required=True, help="止损价")
     p_ps.add_argument("--capital", type=float, default=None, help="总资金（不填则用 portfolio.json 或默认值）")
 
+    # intraday（盘中实时分析：开盘量能 / 板块封单与开盘率 / 实时K线与资金）
+    p_it = sub.add_parser("intraday",
+                          help="盘中实时分析（开盘半小时量能/板块封单率与开盘率/实时K线资金）")
+    it_sub = p_it.add_subparsers(dest="intraday_action")
+
+    p_ov = it_sub.add_parser("openvol", help="A股/港股开盘半小时成交量与历史比对")
+    p_ov.add_argument("--market", choices=["cn", "hk", "both"], default="both",
+                      help="市场，默认 both（分别输出，不做横向比较）")
+    p_ov.add_argument("--days", type=int, default=20, help="历史比对天数（默认20）")
+    p_ov.add_argument("--date", help="指定回放日 YYYY-MM-DD（默认最近交易日）")
+    p_ov.add_argument("--no-snapshot", action="store_true", help="不把当日曲线写入本地快照库")
+    p_ov.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_sc = it_sub.add_parser("sector", help="指定板块封单率/开盘率与历史比对")
+    p_sc.add_argument("--board", help="东财板块代码，如 BK0447")
+    p_sc.add_argument("--name", help="板块名称关键词，如 半导体")
+    p_sc.add_argument("--days", type=int, default=20, help="历史比对天数（默认20）")
+    p_sc.add_argument("--date", help="指定回放日 YYYY-MM-DD")
+    p_sc.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_rt = it_sub.add_parser("realtime", help="盘中实时K线与资金流")
+    p_rt.add_argument("--code", required=True, help="标的代码，如 600519 / 00700 / 000001")
+    p_rt.add_argument("--market", choices=["cn", "hk"], default="cn", help="市场（默认 cn）")
+    p_rt.add_argument("--period", choices=["m1", "m5", "m15", "m30", "m60", "day"],
+                      default="m5", help="K线周期（默认 m5）")
+    p_rt.add_argument("--bars", type=int, default=20, help="K线根数（默认20）")
+    p_rt.add_argument("--daily-flow", type=int, default=5, help="日频资金流天数（默认5）")
+    p_rt.add_argument("--no-flow", action="store_true", help="不取资金流")
+    p_rt.add_argument("--index", action="store_true",
+                      help="按指数代码解析（如 000001=上证综指、399106=深证综指、HSI=恒指）")
+    p_rt.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_snap = it_sub.add_parser("snapshot", help="采集当日开盘量能曲线入库（供定时任务调用）")
+    p_snap.add_argument("--market", choices=["cn", "hk", "both"], default="both")
+    p_snap.add_argument("--json", action="store_true", help="输出 JSON")
+
+    it_sub.add_parser("status", help="数据通道自检 + 市场状态 + 本地快照库统计").add_argument(
+        "--json", action="store_true", help="输出 JSON")
+
+    p_bd = it_sub.add_parser("boards", help="按关键词检索东财板块代码")
+    p_bd.add_argument("--query", required=True, help="板块名称关键词")
+    p_bd.add_argument("--json", action="store_true", help="输出 JSON")
+
     args = parser.parse_args()
 
     if args.command == "init":
@@ -3284,5 +3335,8 @@ if __name__ == "__main__":
         cmd_exit_levels(code=args.code, entry=args.entry, strategy=args.strategy)
     elif args.command == "position-size":
         cmd_position_size(entry=args.entry, stop=args.stop, capital=args.capital)
+    elif args.command == "intraday":
+        from intraday import cli as intraday_cli
+        intraday_cli.run(args)
     else:
         parser.print_help()
