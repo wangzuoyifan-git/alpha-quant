@@ -157,6 +157,17 @@ echo "========================================"
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] 每日更新开始"
 echo "========================================"
 
+# 0a. AKShare 接口自检：上游批量改名后，旧接口名会抛 AttributeError，
+#     而多数调用点被 try/except 吞掉只打 warning，导致数据静默停更。
+#     显式校验并在失效时阻断整轮，避免「跑了几小时、其实一个域都没更新」。
+echo ""
+echo "[$(date '+%H:%M:%S')] [0a/10] AKShare 接口兼容自检..."
+if ! "${PYTHON}" scripts/check_akshare.py --check; then
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] [致命] AKShare 接口自检失败，终止本次更新"
+  exit 1
+fi
+echo "[$(date '+%H:%M:%S')] [0a/10] AKShare 接口兼容自检 完成"
+
 # 0. Tushare 连通性预检：tushare 在 HTTP 非 2xx 时会静默返回空表，
 #    若接口不可用，后续所有"基础列表"都会为空并伪装成 0 更新。预检失败直接终止。
 echo ""

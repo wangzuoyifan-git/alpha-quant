@@ -713,7 +713,19 @@ class HKDownloader:
         if connect_only:
             if connect_codes:
                 _log(f"使用港股通成分列表（{len(connect_codes)} 只）")
-                full = self._get_full_list()
+                # 正常路径：与 Tushare 全市场列表取交集，过滤已退市/更名的标的。
+                # 但 hk_basic 是独立外部源，网络抖动或接口限流会抛 TushareEmptyError；
+                # 此时若直接让整轮更新崩掉，会导致「明明已有可用的港股通列表，
+                # 却一只都更不了」。故降级为直接使用港股通列表（其本身已是有效成分），
+                # 并显式告警，让降级可见而不是静默吞掉。
+                try:
+                    full = self._get_full_list()
+                except TushareEmptyError as e:
+                    fallback = [(c, n) for c, n in connect_codes.items()]
+                    _log(f"[警告] Tushare 全市场列表不可用（{e}），"
+                         f"降级直接使用港股通成分列表（{len(fallback)} 只）；"
+                         f"可能含少量已退市标的，待 hk_basic 恢复后重跑可自动收敛。")
+                    return fallback
                 return self._apply_connect(full, connect_codes)
             _log("[警告] 港股通成分列表获取失败，降级为全市场下载。"
                  "可稍后重跑 update-hk 以补齐标的状态。")

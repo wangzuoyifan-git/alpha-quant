@@ -146,7 +146,7 @@ class MetaDownloader:
         # 获取申万一级行业列表
         _log("  获取申万一级行业列表...")
         def _get_first():
-            return ak.sw_index_first_info()
+            return ak.index_first_info_sw()
 
         first_df = _retry(_get_first)
         if first_df is None or first_df.empty:
@@ -156,7 +156,7 @@ class MetaDownloader:
         _log(f"  申万一级行业：{len(first_df)} 个")
 
         # 遍历每个行业，获取成分股
-        # sw_index_first_info 返回 "801010.SI" 格式，index_component_sw 需要 "801010"
+        # index_first_info_sw 返回 "801010.SI" 格式，index_component_sw 需要 "801010"
         all_rows = []
         for _, row in first_df.iterrows():
             industry_code_full = str(row["行业代码"])          # "801010.SI"
@@ -200,13 +200,13 @@ class MetaDownloader:
 
         # 获取申万一级行业列表
         try:
-            first_df = _retry(lambda: ak.sw_index_first_info())
+            first_df = _retry(lambda: ak.index_first_info_sw())
         except Exception as e:
             _log(f"  获取申万行业列表失败: {e}")
             return
 
         industry_codes_full = first_df["行业代码"].astype(str).tolist()
-        # sw_index_first_info 返回 "801010.SI"，index_hist_sw 需要 "801010"
+        # index_first_info_sw 返回 "801010.SI"，index_hist_sw 需要 "801010"
         industry_codes = [c.split(".")[0] for c in industry_codes_full]
         ok = skip = fail = 0
 

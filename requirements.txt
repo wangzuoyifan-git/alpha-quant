@@ -2,7 +2,11 @@
 # 安装命令: pip install -r requirements.txt
 
 # ---- 数据源 ----
-akshare>=1.12.0          # 主数据源（免费，无需注册）
+# AKShare 上游会批量改接口名（1.20.44~46 已发生过一次，导致数据静默停更）。
+# 接口名兼容由 data/ak_compat.py 集中收口，并在每日更新启动前自检：
+#   python scripts/check_akshare.py --check
+# 升级 akshare 后务必跑一次该自检；新增接口只需维护 ALIASES 一张表。
+akshare>=1.12.0          # 主数据源（免费，无需注册）；已验证 1.20.65
 baostock>=0.8.8          # 备用数据源（免费，需注册）
 tushare>=1.2.89          # 可选数据源（需 Token）
 
