@@ -43,6 +43,7 @@ from typing import Optional
 import pandas as pd
 
 import data.store_moneyflow as store
+from data.symbols import stock_ts_code
 
 logger = logging.getLogger(__name__)
 
@@ -220,13 +221,8 @@ def _to_dash_date(d: str) -> str:
 
 
 def _to_ts_code(code: str) -> str:
-    """6 位 A 股代码 -> Tushare ts_code（带交易所后缀）。已带后缀则原样返回。"""
-    code = str(code)
-    if "." in code:
-        return code
-    if code.startswith(("6", "9")):
-        return f"{code}.SH"
-    return f"{code}.SZ"
+    """6 位 A 股代码 -> Tushare ts_code（带交易所后缀）。规则统一见 data/symbols.py。"""
+    return stock_ts_code(code)
 
 
 def _retry(func, max_retries: int = 3, wait_base: float = 2.0):

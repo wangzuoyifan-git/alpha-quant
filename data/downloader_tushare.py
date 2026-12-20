@@ -20,8 +20,11 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
+import numpy as np
+
 import data.store as store
 from data.tushare_utils import call_nonempty, TushareEmptyError
+from data.symbols import stock_ts_code
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +54,8 @@ def _to_ts_date(d: str) -> str:
 
 
 def _ts_code(code: str) -> str:
-    """6位代码 → tushare ts_code（含交易所后缀）"""
-    if code.startswith("6"):
-        return f"{code}.SH"
-    elif code.startswith(("8", "9")):
-        return f"{code}.BJ"
-    else:
-        return f"{code}.SZ"
+    """6位代码 → tushare ts_code（含交易所后缀）。规则统一见 data/symbols.py。"""
+    return stock_ts_code(code)
 
 
 def _index_ts_code(code: str) -> str:
@@ -517,7 +515,8 @@ class TushareKlineDownloader:
             time.sleep(_SLEEP)
             db = self._pro.daily_basic(
                 ts_code=tscode, start_date=sd, end_date=ed,
-                fields="trade_date,pe_ttm,pb,ps_ttm,pcf_ncf_ttm,turnover_rate"
+                fields="trade_date,pe_ttm,pb,ps_ttm,pcf_ncf_ttm,turnover_rate,"
+                       "dv_ratio,dv_ttm,total_mv,circ_mv"
             )
             if db is not None and not db.empty:
                 db = db.rename(columns={
@@ -528,8 +527,9 @@ class TushareKlineDownloader:
                 })
                 db["date"] = pd.to_datetime(db["date"], format="%Y%m%d")
                 # 只 merge 实际返回的估值列（pcf_ncf_ttm 等可能缺失）
-                basic_cols = [c for c in ["pe_ttm", "pb_mrq", "ps_ttm",
-                                          "pcf_ttm", "turn"] if c in db.columns]
+                basic_cols = [c for c in ["pe_ttm", "pb_mrq", "ps_ttm", "pcf_ttm", "turn",
+                                          "dv_ratio", "dv_ttm", "total_mv", "circ_mv"]
+                              if c in db.columns]
                 df = df.merge(db[["date", *basic_cols]], on="date", how="left")
         except Exception as e:
             logger.debug(f"daily_basic {tscode} 失败（忽略）: {e}")
@@ -542,6 +542,53 @@ class TushareKlineDownloader:
         df["is_st"] = "0"
 
         return df
+
+    def backfill_valuation(self, codes=None, start: str = "2024-01-02") -> dict:
+        """为存量 K 线补 daily_basic 的股息率与市值列。
+
+        只处理「这些列缺失或全为空」的标的；只填充空值，不覆盖已有的估值列。
+        失败逐只计数、不抛出，可重复执行（第二次全部 skipped）。
+        """
+        vals = ["dv_ratio", "dv_ttm", "total_mv", "circ_mv"]
+        codes = list(codes) if codes else store.list_codes(asset_type="stock", market="cn")
+        res = {"updated": 0, "skipped": 0, "failed": 0}
+        for i, code in enumerate(codes):
+            existing = store.load(code, asset_type="stock", market="cn")
+            if existing is None or existing.empty:
+                res["skipped"] += 1
+                continue
+            have = [c for c in vals if c in existing.columns and existing[c].notna().any()]
+            if len(have) == len(vals):
+                res["skipped"] += 1
+                continue
+            try:
+                db = self._pro.daily_basic(
+                    ts_code=_ts_code(code), start_date=start.replace("-", ""),
+                    end_date=existing.index[-1].strftime("%Y%m%d"),
+                    fields="trade_date," + ",".join(vals),
+                )
+            except Exception as e:
+                logger.warning(f"backfill_valuation {code} 失败: {e}")
+                res["failed"] += 1
+                continue
+            time.sleep(_SLEEP)
+            if db is None or db.empty:
+                res["failed"] += 1
+                continue
+            db["date"] = pd.to_datetime(db["trade_date"], format="%Y%m%d")
+            db = db.set_index("date").sort_index()
+            merged = existing.copy()
+            for c in vals:
+                if c not in db.columns:
+                    continue
+                s = db[c].reindex(merged.index)
+                col = merged[c] if c in merged.columns else pd.Series(np.nan, index=merged.index)
+                merged[c] = col.where(col.notna(), s)
+            store.replace(code, merged, asset_type="stock", market="cn")
+            res["updated"] += 1
+            if (i + 1) % 500 == 0:
+                logger.info(f"backfill_valuation 进度 {i+1}/{len(codes)}: {res}")
+        return res
 
     def _download_index(self, tscode: str, sd: str, ed: str) -> pd.DataFrame | None:
         """index：index_daily + index_dailybasic（pe_ttm/pb_mrq）"""

@@ -103,9 +103,12 @@ class DeepValueStrategy(BaseStrategy):
             if pd.notna(debt) and debt > max_debt:
                 return []
 
-        # 股息率验证（来自 K 线 df 的 dv_ratio 字段，若有）
-        div_yield = float(last.get("dv_ratio", 0.0) or 0.0) / 100  # dv_ratio 单位为%
-        if min_div_yield > 0 and div_yield < min_div_yield:
+        # 股息率验证（K 线 dv_ratio，单位 %；2026-12-20 起由 daily_basic 提供）。
+        # 要求了最低股息率而数据缺失时，按「不满足」处理：缺证据不等于满足条件，
+        # 此前该列不存在，NaN 参与比较恒为 False，导致过滤从未生效。
+        raw_dv = last.get("dv_ratio", np.nan)
+        div_yield = float(raw_dv) / 100 if pd.notna(raw_dv) else np.nan
+        if min_div_yield > 0 and not (div_yield >= min_div_yield):
             return []
 
         price = float(last["close"])

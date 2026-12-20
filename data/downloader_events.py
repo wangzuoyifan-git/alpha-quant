@@ -13,6 +13,8 @@ from typing import Optional
 
 import pandas as pd
 
+from data.symbols import stock_ts_code
+
 logger = logging.getLogger(__name__)
 
 _FMT = "%Y%m%d"
@@ -743,9 +745,7 @@ def update_events(codes: list = None) -> None:
     start_90 = (today - timedelta(days=90)).strftime(_FMT_DASH)
     end_today = today.strftime(_FMT_DASH)
     if codes:
-        codes = [c if "." in str(c) else
-                 (f"{c}.SH" if str(c).startswith(("6", "9")) else f"{c}.SZ")
-                 for c in codes]
+        codes = [stock_ts_code(c) for c in codes]   # 已带后缀的输入幂等
         _log(f"[2/2] 更新 E2 企业事件（近3月，指定 {len(codes)} 只）...")
     else:
         _log("[2/2] 更新 E2 企业事件（近3月，全市场）...")

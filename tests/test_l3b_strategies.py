@@ -186,6 +186,30 @@ class TestB2DeepValue:
         s = DeepValueStrategy()
         assert s.generate_signals(make_kline(pe=20.0, pb=1.2), "x", "x") == []
 
+    def test_dividend_yield_filter_works_with_data(self, patch_fund):
+        """K 线含 dv_ratio 时，min_div_yield 过滤真实生效（此前该列不存在，过滤从未生效）"""
+        s = DeepValueStrategy({"min_div_yield": 0.02})       # 参数为小数：0.02 = 2%
+        low = make_kline(pe=10.0, pb=1.2)
+        low["dv_ratio"] = 1.0                                   # dv_ratio 为百分数：1.0%
+        assert s.generate_signals(low, "x", "x") == []
+        high = make_kline(pe=10.0, pb=1.2)
+        high["dv_ratio"] = 4.0
+        assert len(s.generate_signals(high, "x", "x")) == 1
+
+    def test_dividend_yield_missing_does_not_pass_filter(self, patch_fund):
+        """要求了最低股息率但数据缺失时，不得静默放行（缺证据 ≠ 满足条件）"""
+        s = DeepValueStrategy({"min_div_yield": 0.02})
+        df = make_kline(pe=10.0, pb=1.2)          # 无 dv_ratio 列
+        assert s.generate_signals(df, "x", "x") == []
+        df2 = make_kline(pe=10.0, pb=1.2)
+        df2["dv_ratio"] = np.nan
+        assert s.generate_signals(df2, "x", "x") == []
+
+    def test_default_min_div_yield_unchanged(self, patch_fund):
+        """默认 min_div_yield=0，行为与此前一致：不要求股息率数据"""
+        s = DeepValueStrategy()
+        assert len(s.generate_signals(make_kline(pe=10.0, pb=1.2), "x", "x")) == 1
+
     def test_negative_pe_rejected(self, patch_fund):
         s = DeepValueStrategy()
         assert s.generate_signals(make_kline(pe=-5.0, pb=1.0), "x", "x") == []

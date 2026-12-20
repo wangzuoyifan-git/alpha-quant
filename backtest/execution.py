@@ -13,6 +13,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from data.symbols import norm_code6
+
 MAIN_LIMIT_PCT = 0.10
 GEM_LIMIT_PCT = 0.20       # 创业板 300/301、科创板 688/689
 BSE_LIMIT_PCT = 0.30       # 北交所 4/8/92 开头
@@ -21,8 +23,8 @@ ETF_LIMIT_PCT = 0.10
 
 
 def normalize_code(code: str) -> str:
-    """去掉 .SH/.SZ/.BJ 等后缀，返回纯数字代码。"""
-    return str(code).split(".")[0].strip()
+    """去掉 .SH/.SZ/.BJ 等后缀，返回纯数字代码。规则统一见 data/symbols.py。"""
+    return norm_code6(code)
 
 
 def limit_pct_for(code: str, asset_type: str = "stock", is_st: bool = False) -> float:

@@ -25,6 +25,7 @@ from typing import Optional
 import pandas as pd
 
 import data.store_fund as store
+from data.symbols import fund_ts_code
 
 logger = logging.getLogger(__name__)
 _FMT_DASH = "%Y-%m-%d"
@@ -37,12 +38,8 @@ def _log(msg: str):
 
 
 def _to_ts_code(code: str) -> str:
-    code = str(code)
-    if "." in code:
-        return code
-    if code.startswith(("15", "16", "18")):
-        return f"{code}.SZ"
-    return f"{code}.SH"
+    """基金代码 → Tushare ts_code。规则统一见 data/symbols.py。"""
+    return fund_ts_code(code)
 
 
 def _norm_index_name(s: str) -> str:
