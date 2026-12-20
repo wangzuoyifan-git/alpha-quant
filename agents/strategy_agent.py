@@ -128,7 +128,7 @@ def evaluate_market_condition() -> dict:
         confidence = 0.6
         trigger_reason = f"PMI={pmi_val} 在 48~52 区间，震荡市"
 
-    return {
+    return _attach_liquidity_credit({
         "regime": regime,
         "risk_mode": risk_mode,
         "confidence": confidence,
@@ -136,7 +136,24 @@ def evaluate_market_condition() -> dict:
         "trigger_reason": trigger_reason,
         # 向后兼容：保留旧字段
         "condition": regime,
-    }
+    })
+
+
+def _attach_liquidity_credit(result: dict) -> dict:
+    """把流动性与信用状态快照挂到 indicators（docs/data.md 2.5「消费端」）。
+
+    只增加 indicators["liquidity_credit"] 一个键，不修改 regime / risk_mode / confidence /
+    trigger_reason；数据缺失或读取失败时不加键。新数据在通过收益验证前不参与 regime 判定。
+    """
+    try:
+        from agents.macro_liquidity import liquidity_credit_snapshot
+        snap = liquidity_credit_snapshot()
+    except Exception as e:
+        logger.debug(f"读取流动性与信用数据失败（忽略）: {e}")
+        return result
+    if snap is not None:
+        result["indicators"]["liquidity_credit"] = snap
+    return result
 
 
 def select_strategies(decision_context=None, market_condition: str = None,

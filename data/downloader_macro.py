@@ -1,9 +1,14 @@
 """
 macro 域下载器
 
-负责下载（13 项，init_db/update_db 均已覆盖）：
+负责下载（16 项，init_db/update_db 均已覆盖）：
   国内:
   - bond_yield  国债收益率（AKShare bond_zh_us_rate，日频，含美债字段）
+  - credit_spread 信用利差 = 中债中短期票据 AAA − 国债（3 年 / 5 年，AKShare bond_china_yield，
+                 日频；该接口单次跨度超一年会静默返回空表，故按自然年分段抓取）
+  - lpr         贷款市场报价利率（AKShare interest_rate_lpr_em，1 年 / 5 年；
+                 2013-10~2019-08 旧 LPR 日频仅 1 年期，2019-08-20 起每月 20 日一行）
+  - shibor      上海银行间同业拆放利率（Tushare shibor，隔夜 / 1 周 / 1 月，日频）
   - m2          M2货币供应（AKShare macro_china_money_supply，月频）
   - cpi_ppi     CPI/PPI（AKShare macro_china_cpi/ppi 东财，月频）
   - pmi         PMI（AKShare macro_china_pmi，月频）
@@ -27,6 +32,7 @@ import time
 from datetime import datetime
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 import data.store_macro as store
@@ -100,6 +106,37 @@ def _retry(func, max_retries: int = 3, wait_base: float = 3.0):
                 raise
 
 
+def _replace_or_keep(data_type: str, out: pd.DataFrame,
+                     min_keep_ratio: float = 0.9) -> bool:
+    """全量重取结果整表覆盖既有文件，带「信息量不得明显减少」的保护。
+
+    credit_spread / lpr / shibor 每次都全量重取，必须用 replace 而不是追加：
+    否则来源删除或修正的行会永久残留在本地（2026-12-20 LPR 空行教训）。
+
+    但整表覆盖有反向风险——来源某些分段静默返回空表时，会用残缺历史覆盖完整历史。
+    因此比较**非空单元格数**：新结果不足既有文件的 ``min_keep_ratio`` 即拒绝覆盖并告警。
+    用非空单元格数而非行数，是为了允许「剔除全空行」这类不损失信息的合法修正。
+
+    返回 True 表示已覆盖，False 表示保留旧表。
+    """
+    if not store.exists(data_type):
+        store.replace(data_type, out)
+        _log(f"  macro/{data_type} 已保存: {len(out)} 行，最新 {out.index.max().date()}")
+        return True
+    old = store.load(data_type)
+    n_old = int(old.notna().to_numpy().sum()) if old is not None else 0
+    n_new = int(out.notna().to_numpy().sum())
+    if n_new < min_keep_ratio * n_old:
+        logger.warning(
+            "macro/%s 拒绝覆盖：新结果非空单元格 %d 个，不足既有文件 %d 个的 %.0f%%，"
+            "疑为来源分段缺失；已保留旧表。确认要覆盖请手动删除 data/macro/%s.parquet 后重跑",
+            data_type, n_new, n_old, min_keep_ratio * 100, data_type)
+        return False
+    store.replace(data_type, out)
+    _log(f"  macro/{data_type} 已保存: {len(out)} 行，最新 {out.index.max().date()}")
+    return True
+
+
 class MacroDownloader:
 
     def init_db(self, start: str = DEFAULT_START) -> None:
@@ -108,26 +145,30 @@ class MacroDownloader:
         _log(f"Macro 域初始化  起始: {start}")
         _log("=" * 55)
 
-        _log("[1/7] 下载国债收益率...")
+        _log("[1/8] 下载国债收益率...")
         self._download_bond_yield(start=start)
 
-        _log("[2/7] 下载 M2 货币供应...")
+        _log("[2/8] 下载 M2 货币供应...")
         self._download_m2()
 
-        _log("[3/7] 下载 CPI/PPI...")
+        _log("[3/8] 下载 CPI/PPI...")
         self._download_cpi_ppi()
 
-        _log("[4/7] 下载 PMI...")
+        _log("[4/8] 下载 PMI...")
         self._download_pmi()
 
-        _log("[5/7] 下载 CNY/USD 汇率...")
+        _log("[5/8] 下载 CNY/USD 汇率...")
         self._download_cny_usd()
 
-        _log("[6/7] 下载社会融资规模...")
+        _log("[6/8] 下载社会融资规模...")
         self._download_shrongji()
 
-        _log("[7/7] 下载境外宏观指标...")
+        _log("[7/8] 下载境外宏观指标...")
         self._download_overseas()
+
+        _log("[8/8] 下载政策利率（LPR/SHIBOR）与信用利差...")
+        self._download_cn_rates()
+        self._download_credit_spread()
 
         _log("Macro 域初始化完成！")
         self._print_stats()
@@ -136,26 +177,30 @@ class MacroDownloader:
         """增量更新（全量重取 + 去重覆盖，含汇率与境外指标）"""
         _log("Macro 域增量更新...")
 
-        _log("[1/7] 更新国债收益率...")
+        _log("[1/8] 更新国债收益率...")
         self._download_bond_yield(incremental=True)
 
-        _log("[2/7] 更新 M2...")
+        _log("[2/8] 更新 M2...")
         self._download_m2()
 
-        _log("[3/7] 更新 CPI/PPI...")
+        _log("[3/8] 更新 CPI/PPI...")
         self._download_cpi_ppi()
 
-        _log("[4/7] 更新 PMI...")
+        _log("[4/8] 更新 PMI...")
         self._download_pmi()
 
-        _log("[5/7] 更新社融规模...")
+        _log("[5/8] 更新社融规模...")
         self._download_shrongji()
 
-        _log("[6/7] 更新 CNY/USD 汇率...")
+        _log("[6/8] 更新 CNY/USD 汇率...")
         self._download_cny_usd()
 
-        _log("[7/7] 更新境外宏观指标...")
+        _log("[7/8] 更新境外宏观指标...")
         self._download_overseas()
+
+        _log("[8/8] 更新政策利率（LPR/SHIBOR）与信用利差...")
+        self._download_cn_rates()
+        self._download_credit_spread()
 
         _log("Macro 域更新完成！")
         self._print_stats()
@@ -173,6 +218,40 @@ class MacroDownloader:
                 _log(f"  {dtype:16s}: {len(df):5d} 行  最新: {ld}")
             else:
                 _log(f"  {dtype:16s}: 无数据")
+
+    # ------------------------------------------------------------------
+    # 政策利率与信用利差（2026-12-20 新增，见 docs/data.md 2.5）
+    # ------------------------------------------------------------------
+
+    _TSY_CURVE = "中债国债收益率曲线"
+    _AAA_CURVE = "中债中短期票据收益率曲线(AAA)"
+    _BANK_CURVE = "中债商业银行普通债收益率曲线(AAA)"
+
+    def _download_cn_rates(self) -> None:
+        """LPR（AKShare）+ SHIBOR（Tushare）。单一来源失败只记录，不影响其余数据。"""
+        for dtype, fetch, build in (
+            ("lpr", _fetch_lpr, build_lpr),
+            ("shibor", lambda: _fetch_shibor("20240101"), build_shibor),
+        ):
+            try:
+                out = build(fetch())
+                if out is not None and not out.empty:
+                    _replace_or_keep(dtype, out)
+                else:
+                    logger.warning("macro/%s 来源返回空表，未落盘（既有文件不受影响）", dtype)
+            except Exception as e:
+                logger.warning("macro/%s 下载失败（忽略）: %s", dtype, e)
+
+    def _download_credit_spread(self) -> None:
+        """信用利差 = 中债中短期票据 AAA − 国债（3 年 / 5 年），来源 AKShare（按年分段抓取）。"""
+        try:
+            out = build_credit_spread(_fetch_credit_yield())
+            if out is not None and not out.empty:
+                _replace_or_keep("credit_spread", out)
+            else:
+                logger.warning("macro/credit_spread 来源返回空表，未落盘（既有文件不受影响）")
+        except Exception as e:
+            logger.warning("macro/credit_spread 下载失败（忽略）: %s", e)
 
     def _download_bond_yield(self, start: str = DEFAULT_START,
                              incremental: bool = False) -> None:
@@ -796,3 +875,108 @@ class MacroDownloader:
         out = pd.concat(frames, axis=1)
         out.index = pd.to_datetime(out.index)
         return out.sort_index()
+
+
+# ----------------------------------------------------------------------
+# 政策利率与信用利差：整理函数与来源（2026-12-20 新增）
+# ----------------------------------------------------------------------
+
+def build_credit_spread(raw: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """ak.bond_china_yield 原始表 → 国债 / AAA 票据 / AAA 银行债收益率与信用利差（单位 %）。
+
+    曲线缺失时对应列全为 NaN，不报错。
+    """
+    if raw is None or raw.empty:
+        return None
+    df = raw.copy()
+    df["日期"] = pd.to_datetime(df["日期"], errors="coerce")
+    df = df.dropna(subset=["日期"])
+    out = pd.DataFrame(index=pd.DatetimeIndex(df["日期"].unique()))
+    for label, prefix in ((MacroDownloader._TSY_CURVE, "tsy"),
+                          (MacroDownloader._AAA_CURVE, "aaa"),
+                          (MacroDownloader._BANK_CURVE, "bank_aaa")):
+        part = df[df["曲线名称"] == label]
+        if part.empty:
+            out[f"{prefix}_3y"] = np.nan
+            out[f"{prefix}_5y"] = np.nan
+            continue
+        part = part.set_index("日期").sort_index()
+        part = part[~part.index.duplicated(keep="last")]
+        out[f"{prefix}_3y"] = pd.to_numeric(part["3年"], errors="coerce").reindex(out.index)
+        out[f"{prefix}_5y"] = pd.to_numeric(part["5年"], errors="coerce").reindex(out.index)
+    out["spread_aaa_3y"] = out["aaa_3y"] - out["tsy_3y"]
+    out["spread_aaa_5y"] = out["aaa_5y"] - out["tsy_5y"]
+    out.index.name = "date"
+    return out.sort_index()
+
+
+def build_lpr(raw: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """ak.interest_rate_lpr_em → lpr_1y / lpr_5y（单位 %）。
+
+    源表自 1991 年起，2019-08 改革前的行只有「贷款基准利率」、两个 LPR 列全空，
+    这类行不携带信息，直接丢弃。LPR 自 2019-08 起每月 20 日发布一行（含未变动月份）。
+    """
+    if raw is None or raw.empty:
+        return None
+    out = pd.DataFrame({
+        "date": pd.to_datetime(raw["日期"], errors="coerce"),
+        "lpr_1y": pd.to_numeric(raw["1年期LPR"], errors="coerce"),
+        "lpr_5y": pd.to_numeric(raw["5年期以上LPR"], errors="coerce"),
+    }).dropna(subset=["date"]).set_index("date").sort_index()
+    out.index.name = "date"
+    out = out[~out.index.duplicated(keep="last")]
+    return out.dropna(how="all")
+
+
+def build_shibor(raw: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """Tushare shibor → on / 1w / 1m / 3m / 6m / 9m / 1y（单位 %）。"""
+    if raw is None or raw.empty:
+        return None
+    out = raw.copy()
+    out["date"] = pd.to_datetime(out["date"], format="%Y%m%d", errors="coerce")
+    out = out.dropna(subset=["date"]).set_index("date").sort_index()
+    for c in out.columns:
+        out[c] = pd.to_numeric(out[c], errors="coerce")
+    out.index.name = "date"
+    return out[~out.index.duplicated(keep="last")]
+
+
+def _fetch_credit_yield(start: str = "20180101",
+                        end: Optional[str] = None) -> Optional[pd.DataFrame]:
+    """中债收益率曲线原始长表（列：曲线名称 / 日期 / 各期限）。
+
+    AKShare ``bond_china_yield`` **单次查询跨度超过约一年会静默返回空表**
+    （2026-12-20 实测：2018→2026、2025-07→2026-12 均为 0 行，按自然年分段正常），
+    因此按自然年分段抓取后拼接。某一段为空只记日志；整段抛错则向上抛，由调用方记录，
+    不用残缺数据冒充完整历史。
+    """
+    import akshare as ak
+
+    end = end or datetime.now().strftime("%Y%m%d")
+    y0, y1 = int(start[:4]), int(end[:4])
+    parts = []
+    for y in range(y0, y1 + 1):
+        s = start if y == y0 else f"{y}0101"
+        e = end if y == y1 else f"{y}1231"
+        part = ak.bond_china_yield(start_date=s, end_date=e)
+        if part is None or part.empty:
+            logger.warning("macro/credit_spread 来源在 %s~%s 返回空表", s, e)
+            continue
+        parts.append(part)
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts, ignore_index=True).drop_duplicates(
+        subset=["曲线名称", "日期"], keep="last")
+
+
+def _fetch_lpr() -> Optional[pd.DataFrame]:
+    import akshare as ak
+    return ak.interest_rate_lpr_em()
+
+
+def _fetch_shibor(start: str) -> Optional[pd.DataFrame]:
+    from config.settings import DATA_SOURCE
+    import tushare as ts
+    pro = ts.pro_api(DATA_SOURCE.get("tushare_token", ""))
+    return pro.shibor(start_date=start.replace("-", ""),
+                      end_date=datetime.now().strftime("%Y%m%d"))

@@ -43,6 +43,8 @@ VALID_TYPES = (
     # 境外
     "us_bond_yield", "vix", "dxy", "oil_wti",
     "copper_lme", "sp500", "hsi", "fed_rate",
+    # 2026-12-20 新增：信用利差 / 政策利率（见 docs/data.md 2.5）
+    "credit_spread", "lpr", "shibor",
 )
 
 
