@@ -329,7 +329,7 @@ run_hk_step "[8/10] 更新港股资金流" \
 run_hk_step "[9/10] 更新港股分红事件" \
   "${PYTHON}" main.py update-hk-events
 
-# 10. factor 域（台阶二前为空，空跑占位）
+# 10. factor 域（首批 10 个因子：全量重算后只追加已存最新日之后的行）
 run_step "[10/10] 更新 factor 域" "${PYTHON}" -c "
 from data.downloader_factor import FactorDownloader
 FactorDownloader().update_db()

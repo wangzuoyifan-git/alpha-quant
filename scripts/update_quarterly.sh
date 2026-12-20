@@ -4,7 +4,7 @@
 # 建议在季报披露期后运行（4月/8月/10月/次年1月）
 #
 # crontab 配置示例（每月1日 09:00 检查，季报期自动更新）：
-#   0 9 1 1,4,8,10 * /home/wz/alpha-quant/scripts/update_quarterly.sh
+#   0 9 1 1,4,8,10 * /path/to/alpha-quant/scripts/update_quarterly.sh
 # 脚本内部会 tee 到 logs/update_quarterly.log，crontab 无需再重定向
 #
 # 说明：
@@ -17,22 +17,38 @@
 
 set -uo pipefail
 
-PROJ_DIR="/home/wz/alpha-quant"
-PYTHON="${PROJ_DIR}/venv/bin/python3"
+# 项目目录按脚本位置推导；Python 优先取 Windows venv，其次 Linux venv（Git Bash 与 WSL 通用）
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJ_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 LOG_DIR="${PROJ_DIR}/logs"
 LOG_FILE="${LOG_DIR}/update_quarterly.log"
+LOCK_DIR="${LOG_DIR}/update_quarterly.lock.d"
+
+if [ -x "${PROJ_DIR}/.venv/Scripts/python.exe" ]; then
+  PYTHON="${PROJ_DIR}/.venv/Scripts/python.exe"
+elif [ -x "${PROJ_DIR}/venv/bin/python3" ]; then
+  PYTHON="${PROJ_DIR}/venv/bin/python3"
+else
+  PYTHON="python3"
+fi
+
+# Windows Python 输出中文需 UTF-8，避免日志乱码
+export PYTHONIOENCODING=utf-8
 
 mkdir -p "${LOG_DIR}"
 cd "${PROJ_DIR}"
 
 exec > >(tee -a "${LOG_FILE}") 2>&1
 
-# 防止重复运行
-exec 9>"${LOG_DIR}/update_quarterly.lock"
-if ! flock -n 9; then
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] 环境: PROJ_DIR=${PROJ_DIR}  PYTHON=${PYTHON}"
+
+# 防止重复运行（mkdir 原子操作；Git Bash 没有 flock）
+if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] 已有 update_quarterly 实例在运行，本次退出"
   exit 1
 fi
+release_lock() { rmdir "${LOCK_DIR}" 2>/dev/null || true; }
+trap release_lock EXIT HUP INT TERM
 
 FAILED=()
 

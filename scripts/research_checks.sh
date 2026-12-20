@@ -18,8 +18,17 @@
 # =============================================================
 set -euo pipefail
 
-PROJ_DIR="/home/wz/alpha-quant"
-PYTHON="${PROJ_DIR}/venv/bin/python3"
+# 项目目录按脚本位置推导；Python 优先取 Windows venv，其次 Linux venv（Git Bash 与 WSL 通用）
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJ_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [ -x "${PROJ_DIR}/.venv/Scripts/python.exe" ]; then
+  PYTHON="${PROJ_DIR}/.venv/Scripts/python.exe"
+elif [ -x "${PROJ_DIR}/venv/bin/python3" ]; then
+  PYTHON="${PROJ_DIR}/venv/bin/python3"
+else
+  PYTHON="python3"
+fi
+export PYTHONIOENCODING=utf-8
 START="${START:-2024-07-01}"
 END="${END:-2026-10-26}"
 WITH_WF=0

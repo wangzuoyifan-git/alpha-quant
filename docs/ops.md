@@ -517,7 +517,7 @@ scripts/update_daily.sh
 #       → [4]events(约1-2min；E2 按日期批量，含回购)
 #       → [5]macro(含汇率/境外) → [6]update-hk(港股通) → [7]update-hk-valuation(约30m)
 #       → [8]update-hk-moneyflow(约20m，按1.5s/只限速) → [9]update-hk-events(约15m)
-#       → [10]factor(台阶二前空跑) → scan(stock，默认注释)
+#       → [10]factor（首批因子全量重算后追加新交易日） → scan(stock，默认注释)
 # 注：北向个股持股 hk_hold 为季度披露且按代码逐只，不在每日脚本，见季度脚本
 # 注：开始前做 Tushare 连通性预检（stock_basic >1000 只），失败直接退出，避免接口抖动空跑假成功
 # 注：结束前核对 market/stock、moneyflow/stock 是否达到最近交易日，不达标退出码 1；
@@ -537,19 +537,26 @@ scripts/update_daily.sh
 
 ```bash
 scripts/update_weekly.sh
-# 执行：[1]meta → [2]macro → [3]港股财务(约1h) → [4]A股PCF(约1-1.5h)
+# 执行：[1]meta → [2]macro（含信用利差/LPR/SHIBOR） → [3]港股财务(约1h) → [4]A股PCF(约1-1.5h)
 #       → [5]seat-dict import → [6]seat-dict build → [7]fund 域（ETF列表+映射）
-# 注：events 域在每日脚本中更新；ETF 份额/净值按需 update-fund --codes；单步失败不中断；带 flock
+#       → [8]A股财务原始科目 update-finstmt（按披露日历只补新披露的报告期，可断点续跑）
+# 注：events 域在每日脚本中更新；ETF 份额/净值按需 update-fund --codes；单步失败不中断
+# 注：财务原始科目首次需全量抓取（约 3×5200 次接口调用、1 小时左右），之后每周只抓新披露的股票。
+#     披露高峰期（4 月下旬、8 月下旬）如需更及时，可手动执行 `python main.py update-finstmt`
 ```
 
 ### 每季度（季报披露后，约1月/4月/8月/10月）
 
 ```bash
 scripts/update_quarterly.sh
-# 执行：[1]A股 fundamental 域 update_db（更新财务数据）
+# 执行：[1]A股 fundamental 域 update_db（更新财务比率）
 #       → [2]北向个股持股 update-hk-hold --from-portfolio --from-lhb 30（季度披露，约数百只）
-# 注：港股财务在每周脚本中更新；单步失败不中断，末尾汇总；带 flock 并发锁
+# 注：港股财务、A股财务原始科目在每周脚本中更新；单步失败不中断，末尾汇总
 ```
+
+> 每日、每周、每季度三个脚本均按脚本所在位置推导项目目录，并自动选择 Python
+> （Windows `.venv` > Linux `venv` > 系统 `python3`），Git Bash 与 WSL 都可直接运行；
+> 并发锁用 `mkdir` 实现（Windows 的 Git Bash 没有 `flock`）。
 
 ### 研究与回测检查（手动）
 
@@ -567,7 +574,7 @@ bash scripts/research_checks.sh --with-walkforward --with-platform
 ```bash
 crontab -e
 
-# 每个交易日 17:30 运行每日更新（脚本内部自带日志与 flock 并发锁）
+# 每个交易日 17:30 运行每日更新（脚本内部自带日志与并发锁；路径按实际安装位置修改）
 30 17 * * 1-5 /home/wz/alpha-quant/scripts/update_daily.sh
 
 # 每周六 10:00 运行每周更新
