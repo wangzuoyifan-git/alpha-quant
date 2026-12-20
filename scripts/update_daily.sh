@@ -25,7 +25,7 @@
 #   - 结束前核对 market/stock、moneyflow/stock 是否达到最近交易日，不达标计入失败
 #     （退出码 1）；market/hk 因港A节假日不同仅告警，不阻断
 #   - 收尾同时核对 A 股财务比率库五类是否达到当前应披露的报告期（抽样 300 只，达标 ≥90%），
-#     不达标计入失败。财务库由每季度脚本更新，此项用于发现停更；BaoStock 端口不可达时会持续失败
+#     不达标计入失败。收尾校验之前会先对未达标的类型做增量补抓；补抓或校验失败都会计入失败
 #   - 目标交易日按本次启动时刻快照：16:00 前启动只更新到上一交易日；即使任务跑到
 #     收盘后也不改目标，当日数据由下一次运行补。K线/资金流共用该快照。
 #   - 港股步骤仅在盘中 09:30–16:15 跳过（数据未落定）；收盘后/开盘前（含跨夜到凌晨）正常执行
@@ -339,6 +339,20 @@ FactorDownloader().update_db()
 
 # 11. 扫描信号（默认关闭，需要时取消注释）
 #run_step "[11/11] 扫描信号" "${PYTHON}" main.py scan --types stock
+
+# 财务比率库补齐：五类都已达到当前应披露的报告期时直接跳过；否则只对未达标的类型做增量更新
+# （只请求本地未达标的股票）。BaoStock 会话在批量请求中途可能失效，下载器会自动重连并补抓。
+# 单步失败不中断后续步骤，收尾校验仍会报告未达标的类型。
+run_step "补齐 A 股财务比率库（未达标时增量更新）" "${PYTHON}" -c "
+import data.store_fundamental as store_fund
+stale = store_fund.stale_types()
+if not stale:
+    print('财务比率库五类均已达到应披露报告期，跳过')
+    raise SystemExit(0)
+print('财务比率库未达标的类型:', ', '.join(stale))
+from data.downloader_fundamental import FundamentalDownloader
+FundamentalDownloader().update_db(stale, incremental=True)
+"
 
 # 收尾校验：核对核心域最新日期是否达到最近交易日（以运行启动日为准）。
 # 这是防止"接口抖动 -> 0 更新 -> 假成功"的最后一道防线。

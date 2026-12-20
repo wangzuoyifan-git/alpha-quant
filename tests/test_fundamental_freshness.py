@@ -196,10 +196,12 @@ class _RS:
 def fake_baostock(monkeypatch):
     """假的 BaoStock：记录调用，可指定登录失败、某接口返回错误码，或对指定股票返回空。"""
     mod = types.ModuleType("baostock")
-    calls = types.SimpleNamespace(query=[], login=0, login_error="0", api_errors={}, empty_codes=set())
+    calls = types.SimpleNamespace(query=[], login=0, login_error="0", api_errors={}, empty_codes=set(),
+                                  dead_after=None, served=0, revive=True)
 
     def _login():
         mod._calls.login += 1
+        mod._calls.served = 0                       # 新会话从零计数
         return types.SimpleNamespace(error_code=mod._calls.login_error, error_msg="login failed")
 
     def _basic():
@@ -210,7 +212,15 @@ def fake_baostock(monkeypatch):
         def _call(code, year, quarter):
             mod._calls.query.append((fn_name, code, year, quarter))
             err = mod._calls.api_errors.get(fn_name, "0")
-            rows = [] if code in mod._calls.empty_codes else [[code, f"{year}-{quarter * 3:02d}-30", "0.1"]]
+            dead_after = mod._calls.dead_after
+            if dead_after is not None and (not mod._calls.revive or mod._calls.login == 1) \
+                    and mod._calls.served >= dead_after:
+                rows = []                           # 会话失效：不抛异常，只返回空
+            elif code in mod._calls.empty_codes:
+                rows = []
+            else:
+                rows = [[code, f"{year}-{quarter * 3:02d}-30", "0.1"]]
+            mod._calls.served += 1
             return _RS(rows, fields=["code", "statDate", "roeAvg"], error_code=err, error_msg="no data")
         return _call
 
@@ -298,3 +308,40 @@ class TestDownloader:
         self._fast(monkeypatch, fake_baostock).update_db(["profit", "balance"])
         res = sf.freshness(["profit", "balance"], as_of=date(2027, 1, 15))
         assert all(not r["stale"] for r in res.values())
+
+    # ---- 会话中途失效（2026-12-20：利润类写入 2281 只后其余全部取空，重新登录后恢复）
+
+    def test_incremental_skips_stocks_already_current(self, fake_baostock, fund_dir, monkeypatch):
+        """增量更新只请求本地未达到应披露报告期的股票。"""
+        _write("600000", "profit", "2026-09-30")
+        self._fast(monkeypatch, fake_baostock).update_db(["profit"], incremental=True)
+        queried = {code for _, code, _, _ in fake_baostock._calls.query}
+        assert "sh.600000" not in queried and "sz.000001" in queried
+
+    def test_dead_session_triggers_relogin_and_second_pass(self, fake_baostock, fund_dir, monkeypatch):
+        """会话在第 1 只之后失效：连续取空触发重连，一轮结束后补抓，最终两只都取到。"""
+        fake_baostock._calls.dead_after = 1                 # 每个会话只成功响应 1 次
+        monkeypatch.setattr(dlf, "EMPTY_STREAK_RELOGIN", 1)
+        self._fast(monkeypatch, fake_baostock).update_db(["profit"])
+        assert fake_baostock._calls.login >= 2
+        assert not sf.freshness(["profit"], as_of=date(2027, 1, 15))["profit"]["stale"]
+
+    def test_still_empty_after_second_pass_is_reported(self, fake_baostock, fund_dir, monkeypatch, capsys):
+        """重新登录也取不到（如限流）：补抓后仍为空，计入「空」并让更新失败。"""
+        fake_baostock._calls.dead_after = 0
+        fake_baostock._calls.revive = False
+        monkeypatch.setattr(dlf, "EMPTY_STREAK_RELOGIN", 1)
+        with pytest.raises(RuntimeError, match="fundamental/profit"):
+            self._fast(monkeypatch, fake_baostock).update_db(["profit"])
+        out = capsys.readouterr().out
+        assert "空=2" in out and "重新登录" in out           # 告警同时输出到标准输出
+
+    def test_incremental_full_pass_when_still_dead_keeps_old_data(self, fake_baostock, fund_dir, monkeypatch):
+        """取不到数据时不能破坏本地已有的旧数据。"""
+        _write("600000", "profit", "2026-06-30")
+        fake_baostock._calls.dead_after = 0
+        fake_baostock._calls.revive = False
+        monkeypatch.setattr(dlf, "EMPTY_STREAK_RELOGIN", 1)
+        with pytest.raises(RuntimeError):
+            self._fast(monkeypatch, fake_baostock).update_db(["profit"], incremental=True)
+        assert sf.last_date("600000", "profit") == "2026-06-30"
