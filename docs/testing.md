@@ -1,8 +1,8 @@
 # Alpha量化 — 测试与验证
 
 > 测试分层定义、当前测试文件、关键测试用例模板、运行规范。
-> 最后更新：2026-12-20 晚（五维数据补齐：新增因子引擎 / 面板 / 估值字段 / 宏观三类 / 分析师域 / 财务原始科目 / 流动性快照等 10 个测试文件；
-> 全量 **950 collected / 948 passed / 2 skipped / 0 failed**，约 112s）。同日早些时候：验收基线修复（注册 `system` 标记使 3 个集成文件恢复收集，并修正 10 个测试自身缺陷，762 passed）。
+> 最后更新：2026-12-20 晚（五维数据补齐：新增因子引擎 / 面板 / 估值字段 / 宏观三类 / 分析师域 / 财务原始科目 / 流动性快照等 11 个测试文件；
+> 全量 **972 collected / 970 passed / 2 skipped / 0 failed**，约 97s）。同日早些时候：验收基线修复（注册 `system` 标记使 3 个集成文件恢复收集，并修正 10 个测试自身缺陷，762 passed）。
 > 历史：2026-10-28 回测体系 P0/P1
 > 新增 `test_execution.py` / `test_pit_data.py` / `test_fast_backtest.py` / `test_portfolio.py` /
 > `test_walkforward.py`；重点测试 146 passed）
@@ -92,8 +92,9 @@
 | `tests/test_analyst_domain.py` | 分析师预期域：长表去重、一致预期、覆盖数按机构去重、限频休眠 | 2026-12-20 新增 |
 | `tests/test_finstmt.py` | 财务原始科目：多版本共存、时点读取不泄露更正公告、单季化/资本开支率/自由现金流、按披露日历断点续跑、命令行 | 2026-12-20 新增 |
 | `tests/test_macro_liquidity.py` | 流动性与信用状态快照：历史分位、极端标记、`as_of` 回看；**接入前后 regime 四个字段逐字段一致** | 2026-12-20 新增 |
+| `tests/test_fundamental_freshness.py` | 财务比率库新鲜度：应披露报告期的日期边界、按达标比例判定、空目录判为过期；`data-status` / 分析工具 / 扫描器三处共用同一判定；下载器登录失败即中止、更新窗口从应披露报告期起算、接口报错计数告警 | 2026-12-20 新增 |
 
-> 2026-12-20 新增的上述 10 个文件合计 **183 passed**（panel 18 / symbols 34 / factor_eval 20 / factor_engine 26 / store_factor::TestFactorFrame 11 / valuation_fields 8 / macro_extra 18 / analyst_domain 15 / finstmt 23 / macro_liquidity 10）。
+> 2026-12-20 新增的上述 11 个文件合计 **205 passed**（panel 18 / symbols 34 / factor_eval 20 / factor_engine 26 / store_factor::TestFactorFrame 11 / valuation_fields 8 / macro_extra 18 / analyst_domain 15 / finstmt 30 / macro_liquidity 10 / fundamental_freshness 15）。
 | **`tests/test_decision_log_enhanced.py`** | **L3 阶段三决策日志增强 + 节点审计（OB-R1/OB-R5）** | **✅ 9 passed** |
 | **`tests/test_analysis.py`** | **A2 辅助分析聚合（技术面/资金流/基本面 P0 + 推送/看板格式化，阶段C新增）** | **✅ 14 passed** |
 | **`tests/test_scanner_filters.py`** | **S4 扫描过滤（北交所/新股/ST/成交额 GAP-02/03/04）** | **✅ 9 passed** |

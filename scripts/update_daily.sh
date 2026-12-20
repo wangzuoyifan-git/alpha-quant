@@ -24,6 +24,8 @@
 #   - 单步失败不中断后续步骤，末尾汇总；有失败或被跳过的步骤时退出码为 1
 #   - 结束前核对 market/stock、moneyflow/stock 是否达到最近交易日，不达标计入失败
 #     （退出码 1）；market/hk 因港A节假日不同仅告警，不阻断
+#   - 收尾同时核对 A 股财务比率库五类是否达到当前应披露的报告期（抽样 300 只，达标 ≥90%），
+#     不达标计入失败。财务库由每季度脚本更新，此项用于发现停更；BaoStock 端口不可达时会持续失败
 #   - 目标交易日按本次启动时刻快照：16:00 前启动只更新到上一交易日；即使任务跑到
 #     收盘后也不改目标，当日数据由下一次运行补。K线/资金流共用该快照。
 #   - 港股步骤仅在盘中 09:30–16:15 跳过（数据未落定）；收盘后/开盘前（含跨夜到凌晨）正常执行
@@ -365,6 +367,17 @@ cn_codes = store.list_codes("stock", market="cn")[:50]
 hk_codes = store.list_codes("stock", market="hk")[:20]
 mf_codes = store_mf.list_codes("stock")[:20]
 
+# A 股财务比率库：季频数据不能按"距今天数"判断，按当前应披露的报告期算达标比例
+# （规则见 docs/data.md 2.3 节）。由每季度脚本负责更新，这里只做发现。
+import data.store_fundamental as store_fund
+
+bad = []
+for dtype, r in store_fund.freshness().items():
+    ok = not r["stale"]
+    print(f"{'[OK]' if ok else '[FAIL]'} fundamental/{dtype}: {r['ok']}/{r['total']} 只达到应披露报告期 {r['expected']}")
+    if not ok:
+        bad.append(f"fundamental/{dtype}")
+
 # A 股必需项：按覆盖率判断（容忍少量停牌/退市/新股），避免个别标的掩盖整体漏更。
 # 覆盖率阈值 90%，也避免"只修了少数股票"被误判为整体已完成。
 required = [
@@ -379,7 +392,6 @@ warn_only = [
      lambda c: store.last_date(c, "stock", market="hk")),
 ]
 
-bad = []
 for name, codes, getter in required:
     ok_n, total = coverage(codes, getter)
     ok = total > 0 and ok_n / total >= 0.9
@@ -393,7 +405,8 @@ for name, codes, getter in warn_only:
     print(f"{'[OK]' if ok else '[WARN]'} {name}: {ok_n}/{total} 只达到 {expected}")
 
 if bad:
-    print(f"收尾校验失败：{', '.join(bad)} 未达到最近交易日 {expected}")
+    print(f"收尾校验失败，未达标的数据域: {', '.join(bad)}（行情类应达到最近交易日 {expected}；"
+          "fundamental/* 应达到当前应披露的报告期，见 docs/data.md 2.3 节）")
     raise SystemExit(1)
 print("收尾校验通过")
 PY

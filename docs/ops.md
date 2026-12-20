@@ -447,6 +447,9 @@ scan 和 portfolio 均按以下规则给出买入委托参考价：
 python3 main.py data-status                       # 各域数据新鲜度 + 后台更新进程实时进度
 ```
 
+财务比率库（`fundamental/*`）在表中按**当前应披露的报告期**显示：列出抽样股票中达到该报告期的比例，
+90% 及以上为正常。其余日频域仍按最新日期距今天数判断。
+
 输出：各域最新日期/距今天数/状态（✓≤3天 / ⚠4~14天 / ✗>14天）  
 若有后台 update/update-moneyflow 进程在跑，顶部实时显示其日志最后一行（含进度条）
 
@@ -541,7 +544,8 @@ scripts/update_weekly.sh
 #       → [5]seat-dict import → [6]seat-dict build → [7]fund 域（ETF列表+映射）
 #       → [8]A股财务原始科目 update-finstmt（按披露日历只补新披露的报告期，可断点续跑）
 # 注：events 域在每日脚本中更新；ETF 份额/净值按需 update-fund --codes；单步失败不中断
-# 注：财务原始科目首次需全量抓取（约 3×5200 次接口调用、1 小时左右），之后每周只抓新披露的股票。
+# 注：财务原始科目默认自 2015-01-01 起；首次需全量抓取（约 3×5200 次接口调用、1 小时左右），之后每周只抓新披露的股票。
+#     把 `--start` 改得更早会重抓全部股票以补齐历史（调用次数不变，详见 docs/data.md 2.11 节）。
 #     披露高峰期（4 月下旬、8 月下旬）如需更及时，可手动执行 `python main.py update-finstmt`
 ```
 
@@ -552,6 +556,9 @@ scripts/update_quarterly.sh
 # 执行：[1]A股 fundamental 域 update_db（更新财务比率）
 #       → [2]北向个股持股 update-hk-hold --from-portfolio --from-lhb 30（季度披露，约数百只）
 # 注：港股财务、A股财务原始科目在每周脚本中更新；单步失败不中断，末尾汇总
+# 注：Windows 下可双击 scripts/run_update_quarterly.bat 运行（检查无实例在跑 → 清锁 → 启动），
+#     日志见 logs/update_quarterly.log；退出码 0=全部成功 1=有失败或锁被占用
+#     第 1 步结束时会复检财务比率库的新鲜度，仍有类型未达到当前应披露的报告期则该步记为失败
 ```
 
 > 每日、每周、每季度三个脚本均按脚本所在位置推导项目目录，并自动选择 Python
@@ -593,6 +600,9 @@ crontab -e
   超时退出码 75。
 - **收尾校验**：核对 `market/stock`、`moneyflow/stock` 的覆盖率是否达到 `TARGET_TRADE_DATE`（≥90%），
   不达标退出码 1；`market/hk` 因港A节假日不同仅告警。
+  同时核对 A 股财务比率库五类数据是否达到**当前应披露的报告期**（抽样 300 只，达标比例 ≥90%，
+  判定规则见 `docs/data.md` 2.3 节），不达标计入失败并退出码 1。每日脚本本身不更新财务比率库
+  （由每季度脚本负责），这一项用于发现财务数据停更；BaoStock 端口不可达时该项会持续失败。
 - **异常修复**：怀疑残缺/异常 K 线时用 `venv/bin/python3 main.py repair-kline --days 5` 强制覆盖；
   `--codes` 可只修指定标的。
 

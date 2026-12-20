@@ -203,6 +203,7 @@ class TestDownloader:
         store_fs.save("000001", _rows(("20260630", "20260829", 1, 1, 1)), "income")
         store_fs.save("000001", _rows(("20260630", "20260829", 1, 1, 1)), "cashflow")
         store_fs.save("000001", _rows(("20260630", "20260829", 1, 1, 1)), "fina")
+        store_fs.save_fetch_meta({"done": {"000001": "20210101"}})     # 历史已按该起始期抓过
         res = dlf.FinstmtDownloader(pro, pause=0, batch=1000).update_db(codes=["600519", "000001"], start="20210101")
         assert res == {"updated": 1, "skipped": 1, "failed": 0}
         assert all(c != "000001.SZ" for name, c in pro.calls)
@@ -211,9 +212,20 @@ class TestDownloader:
         monkeypatch.setattr(dlf, "_today", lambda: date(2026, 12, 20))
         for t in ("income", "cashflow", "fina"):
             store_fs.save("600519", _rows(("20260930", "20261030", 1, 1, 1)), t)
+        store_fs.save_fetch_meta({"done": {"600519": "20210101"}})
         res = dlf.FinstmtDownloader(_FakePro(no_calendar=True), pause=0, batch=1000).update_db(
             codes=["600519", "000001"], start="20210101")
         assert res == {"updated": 1, "skipped": 1, "failed": 0}
+
+    def test_stock_without_fetch_record_is_refetched(self, world, monkeypatch):
+        """存量数据没有"按哪个起始期抓过"的记录：即使最新期已到位也重抓一次，以确认历史覆盖。"""
+        monkeypatch.setattr(dlf, "_today", lambda: date(2026, 12, 20))
+        for t in ("income", "cashflow", "fina"):
+            store_fs.save("600519", _rows(("20260930", "20261030", 1, 1, 1)), t)
+        pro = _FakePro()
+        res = dlf.FinstmtDownloader(pro, pause=0, batch=1000).update_db(codes=["600519"], start="20150101")
+        assert res == {"updated": 1, "skipped": 0, "failed": 0}
+        assert store_fs.fetch_meta()["done"] == {"600519": "20150101"}
 
     def test_incomplete_stock_is_refetched(self, world, monkeypatch):
         """三张表只要有一张缺失或落后，就要重取，不能因为其中一张齐全就跳过。"""
@@ -245,6 +257,47 @@ class TestDownloader:
         assert dlf.fallback_period(date(2026, 8, 10)) == "20260331"       # 半年报季末未满 45 天
         assert dlf.fallback_period(date(2026, 4, 10)) == "20251231"
 
+    # ---- 历史起始期与断点记录 ----
+    @staticmethod
+    def _stock_calls(pro):
+        return [c for _, c in pro.calls if c.endswith(".SH") or c.endswith(".SZ")]
+
+    def test_earlier_start_refetches_even_when_latest(self, world):
+        """把历史往前扩时，已到最新报告期的股票也必须重抓，否则历史永远停在旧起始期。"""
+        dlf.FinstmtDownloader(_FakePro(), pause=0, batch=1000).update_db(codes=["600519"], start="20210101")
+        pro = _FakePro()
+        res = dlf.FinstmtDownloader(pro, pause=0, batch=1000).update_db(codes=["600519"], start="20150101")
+        assert res == {"updated": 1, "skipped": 0, "failed": 0}
+        assert "600519.SH" in self._stock_calls(pro)
+
+    def test_later_start_keeps_earlier_coverage(self, world):
+        """已按更早的起始期抓过的股票，用更晚的起始期调用时仍跳过，记录不被覆盖。"""
+        dlf.FinstmtDownloader(_FakePro(), pause=0, batch=1000).update_db(codes=["600519"], start="20150101")
+        pro = _FakePro()
+        res = dlf.FinstmtDownloader(pro, pause=0, batch=1000).update_db(codes=["600519"], start="20210101")
+        assert res == {"updated": 0, "skipped": 1, "failed": 0}
+        assert self._stock_calls(pro) == []
+        assert store_fs.fetch_meta()["done"]["600519"] == "20150101"     # 记录不被更晚的起始期覆盖
+
+    def test_interrupted_refetch_resumes_without_repeating_done_codes(self, world):
+        dlf.FinstmtDownloader(_FakePro(), pause=0, batch=1000).update_db(
+            codes=["600519", "000001"], start="20210101")
+        res = dlf.FinstmtDownloader(_FakePro(fail_codes={"000001"}), pause=0, batch=1000).update_db(
+            codes=["600519", "000001"], start="20150101")
+        assert res == {"updated": 1, "skipped": 0, "failed": 1}          # 中断在第二只
+        pro = _FakePro()
+        res = dlf.FinstmtDownloader(pro, pause=0, batch=1000).update_db(
+            codes=["600519", "000001"], start="20150101")
+        assert res == {"updated": 1, "skipped": 1, "failed": 0}
+        assert "600519.SH" not in self._stock_calls(pro)                 # 已按新起始期抓过的不再重复
+
+    def test_failed_stock_is_not_recorded_as_done(self, world):
+        res = dlf.FinstmtDownloader(_FakePro(fail_codes={"600519"}), pause=0, batch=1000).update_db(
+            codes=["600519"], start="20150101")
+        assert res["failed"] == 1 and "600519" not in store_fs.fetch_meta()["done"]
+    def test_default_start_is_2015(self):
+        assert dlf.DEFAULT_START == "20150101"
+
 
 class TestCli:
     def test_update_finstmt_command(self, world, monkeypatch, capsys):
@@ -273,3 +326,22 @@ class TestCli:
         monkeypatch.setitem(main.DATA_SOURCE, "tushare_token", "")
         main.cmd_update_finstmt()
         assert "TUSHARE_TOKEN" in capsys.readouterr().out
+
+    def test_update_finstmt_default_start_is_2015(self, world, monkeypatch, capsys):
+        import tushare as ts
+        import main
+        seen = {}
+
+        class Fake:
+            def __init__(self, pro, **kw):
+                pass
+
+            def update_db(self, codes=None, start=""):
+                seen["start"] = start
+                return {"updated": 0, "skipped": 0, "failed": 0}
+
+        monkeypatch.setattr(dlf, "FinstmtDownloader", Fake)
+        monkeypatch.setattr(ts, "pro_api", lambda token, timeout=20: "PRO")
+        monkeypatch.setitem(main.DATA_SOURCE, "tushare_token", "tok")
+        main.cmd_update_finstmt(codes=["600519"])                        # 不传 start，走默认值
+        assert seen["start"] == "20150101"

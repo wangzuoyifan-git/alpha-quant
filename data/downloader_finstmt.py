@@ -4,17 +4,19 @@
 来源 Tushare，必须逐只股票调用（按报告期全市场取需要 ts_code，当前积分档不允许）。
 实测约 250 次/分钟；三张表 × 约 5200 只 ≈ 62 分钟，因此必须可断点续跑。
 
-断点续跑的判定依据是 Tushare `disclosure_date`（披露计划/实际披露日，每个报告期一次调用）：
-  对每只股票取「实际披露日 <= 今天」的最新报告期作为目标期；
-  本地三张表的最新报告期都 >= 目标期 → 跳过，否则重取。
-这样披露窗口期内（如 7/1~8/31）只重抓已披露的股票，未披露的不浪费调用。
-`disclosure_date` 不可用时退回兜底规则 fallback_period（季末满 45 天）。
+断点续跑的判定依据有两条，都满足才跳过一只股票：
+  1. 最新报告期已到位——Tushare `disclosure_date`（披露计划/实际披露日，每个报告期一次调用）：
+     对每只股票取「实际披露日 <= 今天」的最新报告期作为目标期，本地三张表都 >= 目标期才算到位。
+     这样披露窗口期内（如 7/1~8/31）只重抓已披露的股票，未披露的不浪费调用。
+     `disclosure_date` 不可用时退回兜底规则 fallback_period（季末满 45 天）。
+  2. 历史已按不晚于本次的起始期抓过——store_finstmt._fetch_meta.json 逐只记录抓取时使用的起始期。
+     把 start 改得更早时所有股票都会重抓一遍（调用次数不变，逐只调用本就返回全部报告期）。
 
 用法:
   import tushare as ts
   from config.settings import DATA_SOURCE
   pro = ts.pro_api(DATA_SOURCE.get("tushare_token", ""))
-  FinstmtDownloader(pro).update_db()            # 全市场，断点续跑
+  FinstmtDownloader(pro).update_db()            # 全市场，自 2015 年起，断点续跑
   FinstmtDownloader(pro).update_db(codes=["600519"])
 """
 import logging
@@ -38,7 +40,7 @@ SPECS = {
     "fina": ("fina_indicator", "ts_code,end_date,ann_date,f_ann_date,update_flag,"
                                 "q_netprofit_yoy,q_sales_yoy,ebitda,roe_waa,netprofit_margin"),
 }
-DEFAULT_START = "20210101"
+DEFAULT_START = "20150101"
 _CALENDAR_PERIODS = 6           # 回看几个报告期的披露日历（覆盖约 1.5 年）
 
 
@@ -109,17 +111,23 @@ class FinstmtDownloader:
 
         end = today.strftime("%Y%m%d")
         res = {"updated": 0, "skipped": 0, "failed": 0}
+        done = store_fs.fetch_meta()["done"]           # {代码: 抓取时使用的起始期}
         for i, code in enumerate(codes, 1):
             code6 = str(code).split(".")[0]
             target = targets.get(code6)
-            if target and self._is_current(code6, target):
+            history_ok = done.get(code6, "99999999") <= start     # 已按不晚于本次的起始期抓过
+            if target and history_ok and self._is_current(code6, target):
                 res["skipped"] += 1
             elif self._fetch_one(code6, start, end):
                 res["updated"] += 1
+                done[code6] = start
             else:
                 res["failed"] += 1                    # 抓取报错或三张表均无数据
+            if i % 200 == 0:
+                store_fs.save_fetch_meta({"done": done})
             if i % 500 == 0:
                 logger.info("finstmt 进度 %d/%d: %s", i, len(codes), res)
+        store_fs.save_fetch_meta({"done": done})
         return res
 
     def _is_current(self, code6: str, target: str) -> bool:

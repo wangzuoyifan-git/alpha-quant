@@ -401,23 +401,10 @@ class ScanEngine:
                     if latest < last_trading:
                         stale.append("market/etf")
 
-        # D2 基本面（非关键域，过期记录日志不中止）
+        # D2 基本面（非关键域，过期记录日志不中止）：按"当前应披露的报告期"的达标比例判定
         from data import store_fundamental as sf
-        for dtype in sf.VALID_TYPES:
-            codes = sf.list_codes(dtype)
-            if not codes:
-                continue
-            latest = None
-            sample = min(3, len(codes))
-            for code in codes[:sample]:
-                ld = sf.last_date(code, dtype)
-                if ld:
-                    ld_dt = datetime.strptime(ld, "%Y-%m-%d")
-                    if latest is None or ld_dt > latest:
-                        latest = ld_dt
-            if latest:
-                threshold = datetime(today.year, today.month, 1)
-                if latest < threshold and today.month not in (1, 4, 8, 10):
-                    stale.append(f"fundamental/{dtype}")
+        for dtype in sf.stale_types(as_of=today):
+            logger.warning("fundamental/%s 未达到当前应披露的报告期", dtype)
+            stale.append(f"fundamental/{dtype}")
 
         return stale

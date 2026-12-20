@@ -44,13 +44,16 @@ def _log(msg: str):
     logger.info(msg)
 
 
+_LOGIN_FAILED = "BaoStock 登录失败（www.baostock.com:10030 不可达或服务异常），中止财务数据更新"
+
+
 def _print_bar(done: int, total: int, ok: int, skip: int, fail: int,
-               elapsed: float, prefix: str = "下载进度"):
+               elapsed: float, prefix: str = "下载进度", empty: int = 0):
     pct = done / max(total, 1)
     bar = "█" * int(28 * pct) + "░" * (28 - int(28 * pct))
     eta = elapsed / done * (total - done) if done > 0 else 0
     line = (f"{prefix} [{bar}] {done}/{total}"
-            f"  新增:{ok} 跳过:{skip} 失败:{fail}"
+            f"  新增:{ok} 跳过:{skip} 失败:{fail} 空:{empty}"
             f"  已用:{elapsed:.0f}s ETA:{eta:.0f}s")
     if sys.stdout.isatty():
         sys.stdout.write(f"\r{line}   ")
@@ -60,9 +63,14 @@ def _print_bar(done: int, total: int, ok: int, skip: int, fail: int,
             _log(line)
 
 
+def _today() -> datetime:
+    """当前时间（单独成函数，便于测试冻结）。"""
+    return datetime.now()
+
+
 def _current_quarter() -> tuple[int, int]:
     """返回当前季度 (year, quarter)"""
-    now = datetime.now()
+    now = _today()
     return now.year, (now.month - 1) // 3 + 1
 
 
@@ -116,25 +124,49 @@ class FundamentalDownloader:
 
     def update_db(self, data_types: Optional[list] = None) -> None:
         """
-        增量更新：补全最新季度数据。
+        增量更新：补全从应披露报告期到当前季度的数据。
         每季度末（4月/8月/10月/次年1月）运行。
+
+        窗口从"当前应披露的报告期"起算，而不是只取最近两个季度：
+        1 月份运行时最近两个季度是四季度和次年一季度，四季报尚未披露，
+        此前漏掉的三季报就永远补不回来。
+
+        更新的类型在结束后按新鲜度复检，仍未达到应披露报告期时抛出 RuntimeError。
         """
         data_types = data_types or list(QUERY_FUNCS.keys())
         cur_year, cur_q = _current_quarter()
+        exp = store.expected_report_period(_today())
+        start_year, start_q = int(exp[:4]), (int(exp[5:7]) - 1) // 3 + 1
+        quarters = [(y, q) for y in range(start_year, cur_year + 1) for q in range(1, 5)
+                    if (start_year, start_q) <= (y, q) <= (cur_year, cur_q)]
 
-        _log(f"Fundamental 域增量更新  当前季度: {cur_year}Q{cur_q}")
+        _log(f"Fundamental 域增量更新  当前季度: {cur_year}Q{cur_q}  "
+             f"更新范围: {start_year}Q{start_q} ~ {cur_year}Q{cur_q}")
 
         codes = self._get_stock_codes()
 
         for dtype in data_types:
             _log(f"\n--- 更新 {dtype} ---")
-            # 只下载最近2个季度（防止漏数据）
-            prev_q = cur_q - 1 if cur_q > 1 else 4
-            prev_year = cur_year if cur_q > 1 else cur_year - 1
-            quarters = [(prev_year, prev_q), (cur_year, cur_q)]
             self._download_type(codes, dtype, quarters, force=True)
 
+        self._verify_fresh(data_types)
         _log("Fundamental 域更新完成！")
+
+    def _verify_fresh(self, data_types: list) -> None:
+        """更新后按应披露报告期复检；仍有未达标的类型时抛错，让调用方把这次更新记为失败。
+
+        2026-11-10 的运行里资产负债类整类没取到三季报，却因为没有异常而显示「完成」。
+        """
+        res = store.freshness(data_types, as_of=_today())
+        stale = {t: r for t, r in res.items() if r["total"] == 0 or r["coverage"] < store.MIN_COVERAGE}
+        if not stale:
+            return
+        detail = "，".join(
+            f"fundamental/{t} 达标 {r['ok']}/{r['total']}"
+            f"（应披露报告期 {r['expected']}，最新 {r['latest'] or '无数据'}）"
+            for t, r in stale.items())
+        logger.warning("Fundamental 域更新后仍未达标: %s", detail)
+        raise RuntimeError(f"财务比率库更新后仍未达标: {detail}")
 
     # ------------------------------------------------------------------
     # 内部实现
@@ -179,6 +211,8 @@ class FundamentalDownloader:
             # 重试一次
             time.sleep(3)
             ok = self._bs_login_with_timeout(30)
+        if not ok:
+            raise RuntimeError(_LOGIN_FAILED)
         self._set_bs_timeout(60)
         socket.setdefaulttimeout(None)
         try:
@@ -206,15 +240,19 @@ class FundamentalDownloader:
 
         func_name = QUERY_FUNCS[dtype]
         total = len(codes)
-        ok = skip = fail = 0
+        ok = skip = fail = empty = 0
         t0 = time.time()
         consecutive_fails = 0
 
         time.sleep(2)
         socket.setdefaulttimeout(10)
-        self._bs_login_with_timeout(20)
+        # 登录失败必须立即中止：继续循环会让每只股票都等到超时，全市场要跑数天且一只也拿不到数据
+        if not self._bs_login_with_timeout(20):
+            bs.logout()
+            raise RuntimeError(_LOGIN_FAILED)
         self._set_bs_timeout(10)
 
+        api_errors = 0
         try:
             for i, code in enumerate(codes):
                 # 确定需要下载的季度
@@ -253,6 +291,9 @@ class FundamentalDownloader:
                         query_func = getattr(bs, func_name)
                         rs = query_func(code=bs_code, year=year, quarter=quarter)
                         if rs.error_code != "0":
+                            api_errors += 1
+                            logger.debug("%s %s %sQ%s 接口返回错误: %s %s",
+                                         bs_code, dtype, year, quarter, rs.error_code, rs.error_msg)
                             continue
                         if all_fields is None:
                             all_fields = rs.fields
@@ -282,17 +323,23 @@ class FundamentalDownloader:
                 elif quarter_fail:
                     fail += 1
                 else:
-                    skip += 1
+                    empty += 1          # 请求成功但整个窗口内一行都没有，不能记成「跳过」
 
                 _print_bar(i + 1, total, ok, skip, fail,
-                           time.time() - t0, prefix=f"[{dtype}]")
+                           time.time() - t0, prefix=f"[{dtype}]", empty=empty)
 
         finally:
             bs.logout()
 
         if sys.stdout.isatty():
             print()
-        _log(f"[{dtype}] 完成: 新增={ok} 跳过={skip} 失败={fail}")
+        _log(f"[{dtype}] 完成: 新增={ok} 跳过={skip} 失败={fail} 空={empty}")
+        if api_errors:
+            logger.warning("[fundamental/%s] 接口报错 %d 次，对应季度未取到数据", dtype, api_errors)
+        if empty:
+            logger.warning("[fundamental/%s] 有 %d 只股票在更新窗口 %dQ%d ~ %dQ%d 内未取到任何数据"
+                           "（接口返回空，不计入跳过）",
+                           dtype, empty, quarters[0][0], quarters[0][1], quarters[-1][0], quarters[-1][1])
 
     def _print_stats(self) -> None:
         s = store.stats()

@@ -15,8 +15,12 @@ fundamental 域存储层
   load_asof(code, data_type, as_of=None, history=None)  # point-in-time
   exists(code, data_type)
   last_date(code, data_type)
+  expected_report_period(as_of)      # 当前应已披露的报告期
+  freshness(data_types, sample, as_of)   # 各类达标比例
+  stale_types(as_of)                 # 未达标的类型
 """
 import logging
+from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
 
@@ -27,6 +31,9 @@ logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).parent / "fundamental"
 
 VALID_TYPES = ("profit", "balance", "cashflow", "growth", "dupont")
+
+# 达标比例阈值：容忍停牌、退市等少数未披露的公司
+MIN_COVERAGE = 0.9
 
 # 初始化目录（A股保持原路径；港股落在 data/fundamental/hk/ 下）
 for _t in VALID_TYPES:
@@ -88,6 +95,7 @@ def save(code: str, df: pd.DataFrame, data_type: str,
         df = pd.concat([existing, df])
         df = df[~df.index.duplicated(keep="last")]
     df.sort_index(inplace=True)
+    p.parent.mkdir(parents=True, exist_ok=True)        # 全新环境首次写入时目录尚不存在
     df.to_parquet(p, engine="pyarrow", compression="snappy")
     logger.debug(f"fundamental/{market}/{data_type}/{code} 已保存: {len(df)} 期")
 
@@ -189,3 +197,74 @@ def stats(market: str = "cn") -> dict:
         size_mb = round(sum(f.stat().st_size for f in files) / 1024 / 1024, 1)
         result[t] = {"count": len(files), "size_mb": size_mb}
     return result
+
+
+# ---------------------------------------------------------------------------
+# 新鲜度：按"当前应披露的报告期"判定
+# ---------------------------------------------------------------------------
+
+def _to_date(as_of=None) -> date:
+    if as_of is None:
+        return date.today()
+    if isinstance(as_of, datetime):
+        return as_of.date()
+    if isinstance(as_of, str):
+        return datetime.strptime(as_of[:10], "%Y-%m-%d").date()
+    return as_of
+
+
+def expected_report_period(as_of=None) -> str:
+    """
+    返回 as_of 当日应已披露的最新报告期（'YYYY-MM-DD'）。
+
+    披露截止日：一季报与年报 4/30，半年报 8/31，三季报 10/31。
+    取最近一个截止日已过的报告期（截止日当天尚不要求）：
+      1/1 ~ 4/30    → 上年 9/30（上年三季报；当年年报与一季报尚未截止）
+      5/1 ~ 8/31    → 3/31（一季报）
+      9/1 ~ 10/31   → 6/30（半年报）
+      11/1 ~ 12/31  → 9/30（三季报）
+    """
+    d = _to_date(as_of)
+    if 5 <= d.month <= 8:
+        return f"{d.year}-03-31"
+    if 9 <= d.month <= 10:
+        return f"{d.year}-06-30"
+    if d.month >= 11:
+        return f"{d.year}-09-30"
+    return f"{d.year - 1}-09-30"
+
+
+def freshness(data_types: Optional[list] = None, market: str = "cn",
+              sample: int = 300, as_of=None) -> dict:
+    """
+    各类型达到应披露报告期的比例。
+
+    返回 {dtype: {'expected', 'latest', 'ok', 'total', 'coverage', 'stale'}}。
+    latest 为抽样股票中的最新报告期；某类型一只股票都没有时 total=0 且 stale=True。
+    """
+    expected = expected_report_period(as_of)
+    out = {}
+    for dtype in (data_types or VALID_TYPES):
+        codes = sorted(list_codes(dtype, market=market))
+        if len(codes) > sample:                              # 等距抽样，首尾都保留
+            step = len(codes) / sample
+            codes = [codes[int(i * step)] for i in range(sample)]
+        latest, ok = None, 0
+        for code in codes:
+            ld = last_date(code, dtype, market=market)
+            if not ld:
+                continue
+            latest = ld if latest is None or ld > latest else latest
+            ok += ld >= expected
+        total, coverage = len(codes), (ok / len(codes) if codes else 0.0)
+        out[dtype] = {"expected": expected, "latest": latest, "ok": ok, "total": total,
+                      "coverage": round(coverage, 4),
+                      "stale": total == 0 or coverage < MIN_COVERAGE}
+    return out
+
+
+def stale_types(as_of=None, min_coverage: float = MIN_COVERAGE,
+                market: str = "cn") -> list:
+    """返回未达到应披露报告期的类型列表（抽样 300 只，达标比例不足 min_coverage）。"""
+    res = freshness(market=market, as_of=as_of)
+    return [t for t, r in res.items() if r["total"] == 0 or r["coverage"] < min_coverage]

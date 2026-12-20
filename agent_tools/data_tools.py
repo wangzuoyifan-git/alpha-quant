@@ -46,10 +46,14 @@ def check_data_freshness() -> dict:
         if ld and ld < last_trading:
             result["stale"].append("market/stock")
 
-    for dtype in store_fund.VALID_TYPES:
-        codes = store_fund.list_codes(dtype)
-        if codes:
-            result["domains"][f"fundamental/{dtype}"] = store_fund.last_date(codes[0], dtype) or "N/A"
+    # 财务为季频：按"当前应披露的报告期"的达标比例判定，不按距今天数
+    for dtype, r in store_fund.freshness().items():
+        name = f"fundamental/{dtype}"
+        result["domains"][name] = r["latest"] or "N/A"
+        if r["stale"]:
+            logger.warning(
+                "%s 未达到应披露报告期 %s: %d/%d 只达标", name, r["expected"], r["ok"], r["total"])
+            result["stale"].append(name)
 
     for dtype in store_macro.VALID_TYPES:
         ld = store_macro.last_date(dtype)

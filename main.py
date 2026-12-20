@@ -1079,7 +1079,7 @@ def cmd_backfill_valuation(start: str = "2024-01-02", codes=None):
     print(f"股息率/市值回填完成: 更新 {res['updated']} 只, 跳过 {res['skipped']} 只, 失败 {res['failed']} 只")
 
 
-def cmd_update_finstmt(codes=None, start: str = "2021-01-01"):
+def cmd_update_finstmt(codes=None, start: str = "2015-01-01"):
     """更新财务原始科目域（income/cashflow/fina，Tushare 逐只抓取，可断点续跑）"""
     token = DATA_SOURCE.get("tushare_token", "")
     if not token:
@@ -2513,11 +2513,6 @@ def cmd_data_status():
             rows.append((f"macro/{dtype}", d))
             break  # 宏观取一个代表即可
 
-    fund_codes = store_fund.list_codes("profit")
-    if fund_codes:
-        fd = store_fund.last_date(fund_codes[0], "profit")
-        rows.append(("fundamental/profit", fd))
-
     cal = store_meta.last_date("calendar")
     rows.append(("meta/calendar", cal))
 
@@ -2537,6 +2532,25 @@ def cmd_data_status():
                       f"[{color}]{status}[/{color}]")
 
     console.print(table)
+
+    # 财务为季频：不按距今天数，按"当前应披露的报告期"的达标比例单独成表
+    fund_rows = list(store_fund.freshness().items())
+    if fund_rows:
+        expected = fund_rows[0][1]["expected"]
+        ftab = Table(title=f"A 股财务比率库（应披露报告期 {expected}，达标线 90%）", show_lines=False)
+        ftab.add_column("域", style="cyan", width=24)
+        ftab.add_column("抽样最新报告期", width=16)
+        ftab.add_column("达标", justify="right", width=10)
+        ftab.add_column("达标比例", justify="right", width=10)
+        ftab.add_column("状态", width=6)
+        for dtype, r in fund_rows:
+            color = "green" if not r["stale"] else "red"
+            pct = "无数据" if not r["total"] else "{:.0%}".format(r["coverage"])
+            status = "✗" if r["stale"] else "✓"
+            ftab.add_row(f"fundamental/{dtype}", r["latest"] or "无数据", "{}/{}".format(r["ok"], r["total"]),
+                         "[{}]{}[{}]".format(color, pct, color),
+                         "[{}]{}[{}]".format(color, status, color))
+        console.print(ftab)
 
 
 def cmd_schedule():
@@ -2844,7 +2858,7 @@ if __name__ == "__main__":
 
     # update-finstmt
     p_uf = sub.add_parser("update-finstmt", help="更新财务原始科目（营收/归母净利/资本开支/单季同比，可断点续跑）")
-    p_uf.add_argument("--start", default="2021-01-01", help="起始报告期（默认2021-01-01）")
+    p_uf.add_argument("--start", default="2015-01-01", help="起始报告期（默认2015-01-01；改得更早会重抓全部股票以补齐历史）")
     p_uf.add_argument("--codes", nargs="*", default=None, help="只处理指定代码（默认全部 A 股）")
 
     # init-macro

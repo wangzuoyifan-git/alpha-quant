@@ -19,6 +19,7 @@ fundamental 域（store_fundamental）存的是财务分析**比率**，没有�
 
 同一 (end_date, ann_date, update_flag) 视为同一版本，写入时去重。
 """
+import json
 import logging
 from pathlib import Path
 from typing import Optional
@@ -159,3 +160,28 @@ def list_codes(data_type: str) -> list:
 def stats() -> dict:
     """各类型已下载的股票数。"""
     return {t: len(list_codes(t)) for t in VALID_TYPES}
+
+
+_META_NAME = "_fetch_meta.json"
+
+
+def fetch_meta() -> dict:
+    """下载器的断点记录 {'done': {代码: 抓取时使用的起始期 YYYYMMDD}}；无记录或文件损坏时为空。"""
+    p = BASE_DIR / _META_NAME
+    if not p.exists():
+        return {"done": {}}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return {"done": {str(k): str(v) for k, v in raw.get("done", {}).items()}}
+    except (OSError, ValueError) as e:
+        logger.warning("finstmt 断点记录无法读取（%s），本次将不跳过任何股票", e)
+        return {"done": {}}
+
+
+def save_fetch_meta(meta: dict) -> None:
+    """原子写入断点记录：先写临时文件再替换，避免写入中断留下残缺文件。"""
+    p = BASE_DIR / _META_NAME
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps({"done": dict(sorted(meta["done"].items()))}), encoding="utf-8")
+    tmp.replace(p)
