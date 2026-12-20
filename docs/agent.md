@@ -370,7 +370,7 @@ graph.add_conditional_edges("check_data", route_after_check, {...})
 
 职责：市场环境评估、策略选择。
 
-- `evaluate_market_condition()`：读宏观指标（国债利差/PMI/M2/VIX），按阈值规则判断 bull/bear/range/volatile
+- `evaluate_market_condition()`：读宏观指标（国债利差/PMI/M2/VIX），按阈值规则判断 bull/bear/range/volatile。2026-12-20 起额外在 `indicators["liquidity_credit"]` 挂载流动性与信用状态快照（`agents/macro_liquidity.py`，信用利差/SHIBOR/LPR 的历史分位与极端标记）；该快照**只描述状态，不参与 regime 判定**，regime 四个字段不因它改变。
 - `select_strategies(decision_context)`：按策略 6 维画像（regime/style/time_horizon）匹配选择策略组合；兼容旧签名 `select_strategies(market_condition=...)`（@deprecated）
 - `recommend_daily_plan()`：评估环境 → 选策略 → 给出扫描参数建议
 

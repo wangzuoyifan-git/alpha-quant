@@ -204,6 +204,8 @@ main.py
 
 store_*.py  各自独立，互不依赖
 downloader_*.py  各自独立，依赖对应 store_*
+downloader_factor  → research.panel（日期 x 代码面板，唯一加载基座）+ store_factor   # 2026-12-20
+data/factor_spec   因子注册表（FactorSpec + FACTOR_SPECS），被 downloader_factor 与因子评估引用
 ```
 
 ---
@@ -244,6 +246,8 @@ alpha量化/
 │   ├── store.py                 # market 域存取
 │   ├── store_meta.py
 │   ├── store_fundamental.py
+│   ├── store_finstmt.py        # 财务原始科目（income/cashflow/fina，多版本 + 时点读取）
+│   ├── store_analyst.py        # 分析师预期长表（Tushare report_rc）
 │   ├── store_factor.py
 │   ├── store_macro.py
 │   ├── store_moneyflow.py
@@ -255,6 +259,8 @@ alpha量化/
 │   ├── downloader_hk.py         # 港股日线下载（AKShare Sina 主源，港股通标的优先）
 │   ├── downloader_meta.py
 │   ├── downloader_fundamental.py
+│   ├── downloader_finstmt.py    # 财务原始科目（Tushare 逐只，按披露日历断点续跑）
+│   ├── downloader_analyst.py    # 分析师预期（Tushare report_rc，1 次/分钟）
 │   ├── downloader_factor.py
 │   ├── downloader_macro.py
 │   ├── downloader_moneyflow.py

@@ -1,9 +1,11 @@
 # Alpha量化 — 测试与验证
 
 > 测试分层定义、当前测试文件、关键测试用例模板、运行规范。
-> 最后更新：2026-10-28（回测体系 P0/P1：成交真实性、as-of、TTM ROE、组合层、快速引擎、walk-forward；
+> 最后更新：2026-12-20 晚（五维数据补齐：新增因子引擎 / 面板 / 估值字段 / 宏观三类 / 分析师域 / 财务原始科目 / 流动性快照等 10 个测试文件；
+> 全量 **950 collected / 948 passed / 2 skipped / 0 failed**，约 112s）。同日早些时候：验收基线修复（注册 `system` 标记使 3 个集成文件恢复收集，并修正 10 个测试自身缺陷，762 passed）。
+> 历史：2026-10-28 回测体系 P0/P1
 > 新增 `test_execution.py` / `test_pit_data.py` / `test_fast_backtest.py` / `test_portfolio.py` /
-> `test_walkforward.py`；重点测试 146 passed，全量 738 passed/3 skipped，2 个既有失败与本轮无关）
+> `test_walkforward.py`；重点测试 146 passed）
 >
 > **项目基础信息见 `docs/project.md`**
 > **需求与测试追溯矩阵（含完整 GAP 编号覆盖缺口）见 `docs/traceability.md`**
@@ -40,6 +42,26 @@
 - 数据文件依赖（store.load）用 `tmp_path` fixture 构造临时 Parquet，不依赖本地数据库
 - Agent Tool Layer 的测试重点是输入输出契约，不测 LLM 本身
 
+**pytest 标记约定**（`pyproject.toml` 开启 `--strict-markers`，未注册的标记会在收集阶段直接报错）：
+
+| 标记 | 对应级别 | 含义 |
+|---|---|---|
+| `unit` | L1 | 无外部依赖，全部 mock |
+| `integration` | L2 | 依赖本地已有数据，不走网络 |
+| `system` | L3 | 系统级端到端校验，允许访问真实数据源（须带 `--timeout`） |
+| `slow` | 任意 | 耗时较长，可用 `-m "not slow"` 跳过 |
+
+新增标记时必须同步注册到 `pyproject.toml` 的 `markers` 并更新本表。验收基线：全量收集应无 error
+（收集阶段报 `'xxx' not found in markers` 说明有标记未注册，此时集成测试并未真正运行）。
+
+**可移植性与时间稳定性规范**（2026-12-20 基线修复后确立，违反会导致「换个环境 / 过几个月就红」）：
+
+- 子进程调用解释器一律用 `sys.executable`，禁止硬编码 `venv/bin/python3`（Windows 下不存在）。
+- 测试内打开的 SQLite 连接必须在离开临时目录前 `close()`；Windows 不允许删除被占用的文件。
+- 被测代码以「今天」为基准计算窗口时，必须 monkeypatch 其日期函数（如 `smart_money_agent._today`）固定基准日，
+  禁止用绝对日期造数据却不冻结「今天」。
+- 断言注册数量时同步维护清单（如 `BUILTIN_STRATEGIES` 成员集合），新增策略时一并更新。
+
 ---
 
 ## 二、当前测试文件
@@ -60,6 +82,18 @@
 | **`tests/test_macro_regime.py`** | **L1 宏观层分层决策测试（阶段一新增）** | **✅ 12 passed, 1 skipped** |
 | **`tests/test_industry_rotation.py`** | **L2 行业轮动层 + scanner 行业约束穿透（阶段二新增）** | **✅ 8 passed** |
 | **`tests/test_checkpoint_recovery.py`** | **L3 阶段三 Checkpoint 断点续跑（OB-R4/AC14/AC15）** | **✅ 9 passed** |
+| `tests/test_panel.py` | 面板契约：截止日自动取值、缓存键含截止日、停牌日整行缺失、换手率缺失不填 0 | 2026-12-20 新增 |
+| `tests/test_symbols.py` | 代码映射公共规则 + 既有调用点必须走共享规则 | 2026-12-20 新增 |
+| `tests/test_factor_eval.py` | 因子评估口：RankIC（先取成对观测再排名）、中性化、分组收益、前视/噪声/行业三类合成因子自检 | 2026-12-20 新增 |
+| `tests/test_factor_engine.py` | 因子引擎：截断不变性（无未来函数）、落盘值核对、更新只追加新日期 | 2026-12-20 新增 |
+| `tests/test_store_factor.py::TestFactorFrame` | FactorFrame 宽表契约：按单元格 upsert、拒绝 MultiIndex、缺列不抹数据 | 2026-12-20 新增 |
+| `tests/test_valuation_fields.py` | 股息率/市值四字段：字段贯通、只补空值、可重复执行、深估策略读取真实股息率 | 2026-12-20 新增 |
+| `tests/test_macro_extra.py` | 信用利差 / LPR / SHIBOR：构建、按年分段抓取、空表告警、带信息量保护的整表覆盖 | 2026-12-20 新增 |
+| `tests/test_analyst_domain.py` | 分析师预期域：长表去重、一致预期、覆盖数按机构去重、限频休眠 | 2026-12-20 新增 |
+| `tests/test_finstmt.py` | 财务原始科目：多版本共存、时点读取不泄露更正公告、单季化/资本开支率/自由现金流、按披露日历断点续跑、命令行 | 2026-12-20 新增 |
+| `tests/test_macro_liquidity.py` | 流动性与信用状态快照：历史分位、极端标记、`as_of` 回看；**接入前后 regime 四个字段逐字段一致** | 2026-12-20 新增 |
+
+> 2026-12-20 新增的上述 10 个文件合计 **183 passed**（panel 18 / symbols 34 / factor_eval 20 / factor_engine 26 / store_factor::TestFactorFrame 11 / valuation_fields 8 / macro_extra 18 / analyst_domain 15 / finstmt 23 / macro_liquidity 10）。
 | **`tests/test_decision_log_enhanced.py`** | **L3 阶段三决策日志增强 + 节点审计（OB-R1/OB-R5）** | **✅ 9 passed** |
 | **`tests/test_analysis.py`** | **A2 辅助分析聚合（技术面/资金流/基本面 P0 + 推送/看板格式化，阶段C新增）** | **✅ 14 passed** |
 | **`tests/test_scanner_filters.py`** | **S4 扫描过滤（北交所/新股/ST/成交额 GAP-02/03/04）** | **✅ 9 passed** |

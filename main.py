@@ -1063,10 +1063,35 @@ def cmd_init_fundamental(start_year: int = 2024, force: bool = False):
 
 
 def cmd_init_factor(start: str = "2024-01-02"):
-    """初始化 factor 域（资金流向 + 北向资金）"""
+    """全量计算 factor 域（计算型因子：动量/反转/波动率/换手率/价格冲击）"""
     from data.downloader_factor import FactorDownloader
     dl = FactorDownloader()
     dl.init_db(start=start)
+
+
+def cmd_backfill_valuation(start: str = "2024-01-02", codes=None):
+    """为存量 K 线补 daily_basic 的股息率与市值列（只补空值，可重复执行）"""
+    dl = _build_kline_downloader()
+    if not hasattr(dl, "backfill_valuation"):
+        print("backfill-valuation 需要 Tushare（请配置 TUSHARE_TOKEN）")
+        return
+    res = dl.backfill_valuation(codes=codes, start=start)
+    print(f"股息率/市值回填完成: 更新 {res['updated']} 只, 跳过 {res['skipped']} 只, 失败 {res['failed']} 只")
+
+
+def cmd_update_finstmt(codes=None, start: str = "2021-01-01"):
+    """更新财务原始科目域（income/cashflow/fina，Tushare 逐只抓取，可断点续跑）"""
+    token = DATA_SOURCE.get("tushare_token", "")
+    if not token:
+        print("[错误] 未配置 TUSHARE_TOKEN，无法执行 update-finstmt")
+        return
+    import tushare as ts
+    from data.downloader_finstmt import FinstmtDownloader
+    # timeout=20：与 K 线主下载源一致，防单只死堵
+    pro = ts.pro_api(token, timeout=20)
+    res = FinstmtDownloader(pro).update_db(codes=codes, start=start.replace("-", ""))
+    print(f"财务原始科目更新完成: 更新 {res['updated']} 只, 跳过 {res['skipped']} 只（已是最新）, "
+          f"失败 {res['failed']} 只")
 
 
 def cmd_init_macro(start: str = "2024-01-01"):
@@ -1858,7 +1883,8 @@ def _get_adj_factor(code: str, local_last_date: str, hfq_price: float):
         import tushare as _ts
         from datetime import datetime as _dt, timedelta as _td
         _pro = _ts.pro_api(_DS["tushare_token"])
-        _tsc = code + (".SH" if code.startswith("6") or code.startswith("9") else ".SZ")
+        from data.symbols import stock_ts_code as _stock_ts_code
+        _tsc = _stock_ts_code(code)   # 规则统一见 data/symbols.py（92xxxx 北交所归 .BJ）
         _start = (_dt.strptime(local_last_date, "%Y%m%d") - _td(days=10)).strftime("%Y%m%d")
         _raw = _pro.daily(ts_code=_tsc, start_date=_start, end_date=local_last_date)
         if _raw is not None and not _raw.empty:
@@ -2627,7 +2653,7 @@ if __name__ == "__main__":
   python main.py init-meta                     # 初始化行业分类+申万指数+交易日历
   python main.py init-fundamental              # 初始化季频财务数据（2024起）
   python main.py init-fundamental --start-year 2022  # 从2022年开始
-  python main.py init-factor                   # 初始化 factor 域（计算型因子，台阶二）
+  python main.py init-factor                   # 全量计算 factor 域（计算型因子：动量/反转/波动率/换手率/价格冲击）
   python main.py init-macro                    # 初始化宏观经济数据
   python main.py update-macro                  # 增量更新宏观数据（含汇率/境外指标）
   python main.py update-events                 # 增量更新事件域（E1 日历 + E2 企业事件）
@@ -2808,8 +2834,18 @@ if __name__ == "__main__":
     p_init_fund.add_argument("--force", action="store_true", help="强制重新下载已有数据")
 
     # init-factor
-    p_init_factor = sub.add_parser("init-factor", help="初始化 factor 域（资金流向+北向资金）")
+    p_init_factor = sub.add_parser("init-factor", help="全量计算 factor 域（动量/反转/波动率/换手率/价格冲击等计算型因子）")
     p_init_factor.add_argument("--start", default="2024-01-02", help="起始日期（默认2024-01-02）")
+
+    # backfill-valuation
+    p_bv = sub.add_parser("backfill-valuation", help="为存量 K 线补股息率与市值列（只补空值，可重复执行）")
+    p_bv.add_argument("--start", default="2024-01-02", help="起始日期（默认2024-01-02）")
+    p_bv.add_argument("--codes", nargs="*", default=None, help="只处理指定代码（默认全部 A 股）")
+
+    # update-finstmt
+    p_uf = sub.add_parser("update-finstmt", help="更新财务原始科目（营收/归母净利/资本开支/单季同比，可断点续跑）")
+    p_uf.add_argument("--start", default="2021-01-01", help="起始报告期（默认2021-01-01）")
+    p_uf.add_argument("--codes", nargs="*", default=None, help="只处理指定代码（默认全部 A 股）")
 
     # init-macro
     p_init_macro = sub.add_parser("init-macro", help="初始化 macro 域（宏观经济数据）")
@@ -3222,6 +3258,10 @@ if __name__ == "__main__":
         cmd_init_fundamental(start_year=args.start_year, force=args.force)
     elif args.command == "init-factor":
         cmd_init_factor(start=args.start)
+    elif args.command == "backfill-valuation":
+        cmd_backfill_valuation(start=args.start, codes=args.codes)
+    elif args.command == "update-finstmt":
+        cmd_update_finstmt(codes=args.codes, start=args.start)
     elif args.command == "init-macro":
         cmd_init_macro(start=args.start)
     elif args.command == "update-macro":

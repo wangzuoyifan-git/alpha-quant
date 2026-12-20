@@ -141,7 +141,11 @@ store.get_ipo_date(code, market="cn") -> Optional[str]
 store.trading_days_since_ipo(code, market="cn", as_of=None) -> Optional[int]
 ```
 
-A股字段：`open, high, low, close, preclose, volume, amount, turn, trade_status, pct_chg, pe_ttm, pb_mrq, ps_ttm, pcf_ttm, is_st`
+A股字段：`open, high, low, close, preclose, volume, amount, turn, trade_status, pct_chg, pe_ttm, pb_mrq, ps_ttm, pcf_ttm, is_st, dv_ratio, dv_ttm, total_mv, circ_mv`
+
+- 2026-12-20 新增（来源 Tushare `daily_basic`）：`dv_ratio` / `dv_ttm`（股息率，单位 %）、`total_mv` / `circ_mv`（总市值 / 流通市值，单位：万元，Tushare 原始口径）。
+  此前 `deep_value` 策略读取 `dv_ratio` 但 K 线中没有该列，股息率过滤从未生效；市值是因子中性化的前提。
+  存量数据用 `python main.py backfill-valuation` 回填（只补空值，不覆盖已有数据；重复执行安全）。
 
 指数/ETF字段：`open, high, low, close, preclose, volume, amount, pct_chg`
 
@@ -213,15 +217,80 @@ store_fund.last_date(code, data_type, market="cn") -> Optional[str]
 import data.store_factor as store_factor
 
 store_factor.save(factor_name, df, code=None) -> None
-store_factor.load(factor_name, code=None, start=None, end=None) -> Optional[DataFrame]
+store_factor.replace(factor_name, df, code=None) -> None      # 整表覆盖（全量重算）
+store_factor.load(factor_name, code=None, start=None, end=None, codes=None) -> Optional[DataFrame]
 store_factor.exists(factor_name, code=None) -> bool
 store_factor.last_date(factor_name, code=None) -> Optional[str]
 ```
 
-`factor_name` 任意因子名；提供 `code` 时按 `{factor_name}/{code}.parquet` 分片存储，
-否则单文件 `{factor_name}.parquet`。台阶二前暂无已落地因子。
+`factor_name` 任意因子名。**两种存储形态，由是否传 `code` 决定**（2026-12-20 契约修订）：
+
+| 形态 | 触发条件 | 文件 | index | columns | 增量语义 |
+|---|---|---|---|---|---|
+| **横截面宽表**（因子层标准形态） | `code=None` | `{factor_name}.parquet` | `DatetimeIndex`（交易日） | 6 位代码 | **按 `(date, code)` 单元格 upsert** |
+| 单标的时序 | `code="600519"` | `{factor_name}/{code}.parquet` | `DatetimeIndex` | 任意 | 按日期整行覆盖 |
+
+**宽表契约（`FactorFrame`）**
+
+1. `index` 必须是 `DatetimeIndex`（或含 `date` 列，自动设为索引）；**禁止 MultiIndex** —— `(date, code)` 长表会被明确拒绝并
+   抛 `TypeError`，调用方须先 `pivot` 成宽表。历史上 `_normalize` 会静默强转，导致长表报出难以理解的错误，现改为显式契约。
+2. `NaN` 表示「该日该标的不可得」（停牌、未上市、未披露），**不填 0**。
+3. `save()` 合并规则：新值覆盖同单元格旧值，新值缺列/缺日时保留旧值。**禁止按日期整行覆盖** —— 实测整行覆盖会把本次
+   批次未包含的标的静默抹成 NaN（「有数据、无内容」）。需要清空旧值时用 `replace()`。
+4. 宽表与单标的时序不可混用同一 `factor_name`。
+
+> 修订背景：`c8318aa`（2026-06-16 P3 数据域重构）把原资金流存储改名为 factor 域时只改了参数名和文档，
+> 存储逻辑仍是「单标的时序」假设；本次按因子层实际需要（分位数/中性化/IC 均需「某日 × 全部标的」矩阵）修订契约。
+
+**因子引擎（2026-12-20 落地）**
+
+- 因子定义：`data/factor_spec.py` 的 `FactorSpec(name, category, func, lookback, description)` 与注册表 `FACTOR_SPECS`。
+  `func(panel) -> DataFrame`（日期 × 代码宽表），只允许使用 `research.panel` 的字段，**只依赖当日及之前的数据**。
+- 计算：`data/downloader_factor.FactorDownloader`（名字沿用域框架，实际是「计算器」）。
+  `init_db(start)` 全量计算后 `replace()`；`update_db()` 全量重算后把**最新已存日期之后**的行按单元格 upsert 进去。
+  因子在日期 t 的值只取决于 ≤ t 的数据，所以已存行不会变化，增量是安全的。
+- 依赖：`downloader_factor → research.panel`（唯一加载基座）`+ store_factor`。新增因子只需在注册表加一项，
+  `init-factor` / `update-all` 第 5 步 / Agent 工具的 factor 分支自动生效。
+- 上线门槛：每个因子必须先通过 `research/factor_eval.py`（见 `research/README.md`），评估结果见 `research/factor_report.py`。
+
+首批因子（全部日线可算，不需要 Level-2）：
+
+| 名称 | 类别 | 定义 | `lookback` |
+|---|---|---|---|
+| `mom_20` / `mom_60` / `mom_120` | 动量 | `close / close.shift(n) - 1` | 121 |
+| `rev_1` / `rev_5` | 反转 | `close.shift(n) / close - 1`（越大表示近期跌幅越大） | 6 |
+| `vol_20` / `vol_60` | 波动率 | 日对数收益的 n 日滚动标准差 | 61 |
+| `turn_mean_20` | 换手率 | 换手率 20 日均值 | 20 |
+| `turn_ratio_5_60` | 换手率变化 | `turn.rolling(5).mean() / turn.rolling(60).mean() - 1` | 60 |
+| `amihud_20` | 价格冲击 | `mean(|日收益| / 成交额) × 1e9`（Amihud 非流动性） | 20；成交额为 0 的日子不计入 |
+
+> 覆盖率如实在 `research/factor_report.py` 中报告（各因子每日非空比例），不设硬门槛。
+> 基本面因子（EP/BP/ROE/应计利润等）须走 point-in-time 财务矩阵，待 `research/fundamental.py` 扩充字段后加入同一注册表。
 
 ### 2.5 macro 域（data/store_macro.py）
+
+**2026-12-20 新增三类数据**（补「信用利差」「政策利率」缺口；接口限频/权限实测见下）：
+
+| `data_type` | 来源 | 字段（单位：%） | 说明 |
+|---|---|---|---|
+| `credit_spread` | AKShare `bond_china_yield`（中债收益率曲线） | `tsy_3y, tsy_5y, aaa_3y, aaa_5y, bank_aaa_3y, bank_aaa_5y, spread_aaa_3y, spread_aaa_5y` | 信用利差 = 中债中短期票据 AAA 曲线 − 国债曲线（3 年 / 5 年）。**区别于既有的 `cn_spread_10y_2y`，那是期限利差**。该接口**单次查询跨度超过约一年会静默返回空表**（不报错），`_fetch_credit_yield` 因此按自然年分段抓取；来源返回空表时记 WARNING 而不是静默跳过 |
+| `lpr` | AKShare `interest_rate_lpr_em` | `lpr_1y, lpr_5y` | 贷款市场报价利率（单位 %）。**两种频率并存**：2013-10-25 ~ 2019-08-19 为旧 LPR，日频且仅有 `lpr_1y`（`lpr_5y` 为空）；2019-08-20 起为每月 20 日发布一行（遇节假日顺延，含未变动月份），两个期限齐全。源表混有 1991 年起的贷款基准利率行（LPR 两列全空），落盘前已丢弃 |
+| `shibor` | Tushare `shibor` | `on, 1w, 1m, 3m, 6m, 1y` | 上海银行间同业拆放利率，日频 |
+
+- 由 `MacroDownloader._download_cn_rates()` 与 `_download_credit_spread()` 落盘，已接入 `init_db` / `update_db` 的第 8 步。三类均为**全量重取后整表覆盖**（`_replace_or_keep`），不沿用追加写入；覆盖前校验新结果的非空单元格数不少于既有文件的 90%，否则拒绝覆盖并告警（防来源分段缺失时用残缺历史换掉完整历史）。
+- **仍未补齐**：DR007 / 回购利率（Tushare 无权限、AKShare 未找到稳定接口）；通胀预期与经济增长预期（无直接口径数据）；
+  MLF / 准备金率 / 公开市场操作。这些在接入前，`evaluate_market_condition()` 不得假装使用了它们。
+- 交叉验证（2026-12-20 已执行）：`credit_spread.tsy_5y`（中债登官网直连）与既有 `bond_yield.cn_5y`（东财数据中心）在 2024-01-02 ~ 2026-12-18 的 738 个共同交易日**逐日差值均为 0**。注意这是两条独立抓取通道的一致性验证，原始发布方同为中债登。
+- **消费端**（`agents/macro_liquidity.py:liquidity_credit_snapshot()`，2026-12-20 新增）：把三类新数据整理成「流动性与信用状态」快照，
+  挂到 `evaluate_market_condition()` 返回值的 `indicators["liquidity_credit"]`。设计约束：
+  1. **不改既有 regime 标签**。`regime / risk_mode / confidence / trigger_reason` 四个字段在新数据有无的情况下必须完全一致
+     （验收：同一输入下两种情形逐字段相等）。
+  2. **只用历史分位，不设凭空的绝对阈值**。每个指标给出：当前水平、20 日变化（bp）、水平分位、20 日变化分位。
+     分位窗口为最近约 3 年交易日；数据历史不足时用全部可用历史（**至少 120 个观测**，不足则为 `None`，不硬算）。
+     因此字段名 `pct_3y` 表示窗口上限而非保证——SHIBOR 自 2024-01 起才有数据，其分位实际基于约 2 年。
+  3. **只是状态描述，不是交易信号**。`flags` 仅在分位进入两端极值（≥90% 或 ≤10%）时标记，例如 `credit_spread_high`（利差水平处于 3 年 90% 分位以上）、
+     `credit_spread_widening_fast`（20 日走阔幅度处于历史 95% 分位以上）、`shibor_rising_fast`、`lpr_cut_recent` / `lpr_hike_recent`（60 天内降/升息）。
+     **这些标记对未来收益没有任何验证，在通过 `research/factor_eval.py` 或 regime 回测之前不得用于调仓决策。**
 
 ```python
 import data.store_macro as store_macro
@@ -387,6 +456,112 @@ store_fund.load_etf_index_map() / save_etf_index_map(mapping)
 - 数据源：Tushare `fund_basic` / `fund_share` / `fund_nav` / `index_weight`（均 2000 分档，当前 token 可用）；`fund_portfolio`（5000 分）未用。
 - 下载器：`data/downloader_fund.py`（`init_basic` / `build_etf_index_map` / `fetch_share` / `fetch_nav` / `fetch_index_weight` / `update_etf_fund`）。
 
+### 2.10 analyst 域（data/store_analyst.py，2026-12-20 新增）
+
+分析师预期是五维 review 中完全空白的一维。数据源为 Tushare `report_rc`（卖方盈利预测/评级明细）。
+
+```python
+import data.store_analyst as store_analyst
+
+store_analyst.save(df) -> None                                  # 追加去重（code, report_date, org_name, quarter）
+store_analyst.load(start=None, end=None, codes=None) -> Optional[DataFrame]   # 长表
+store_analyst.last_date() -> Optional[str]
+
+from data.downloader_analyst import AnalystDownloader
+AnalystDownloader(pro).init_db(start, end=None, max_days=None)   # 按交易日逐日抓取
+AnalystDownloader(pro).update_db(days=10)                        # 补最近 N 个交易日
+```
+
+**长表字段**：`code`（6 位）、`report_date`、`org_name`（机构）、`quarter`（预测的会计期，如 `2026Q4` 表示 2026 年度）、
+`eps`（预测每股收益，元）、`np`（预测净利润，万元）、`tp`（目标价）、`rating`，以及 `pe, roe, max_price, min_price`。
+
+**⚠️ 两个必须知道的数据限制（2026-12-20 实测）**
+
+1. **接口限频 1 次/分钟**（当前积分档）。只能按日期批量抓（`report_date=YYYYMMDD`），不能按股票抓全量；
+   回补历史须按交易日逐日进行，默认每次调用间隔 61 秒。
+2. **市场覆盖很窄**：单日批量实测只返回约 26 只股票、77 条研报。所以本域只覆盖「有研报入库的股票」，
+   **不能当作全市场一致预期**；一致预期类因子的缺失值占比会很高，覆盖率必须如实报告。
+
+**衍生指标**（`research/analyst.py`，研究轨，全部按公告日做 point-in-time）：
+
+| 指标 | 定义 |
+|---|---|
+| 一致预期 EPS | 截至当日、各机构**最近一次**对某会计年度的预测 EPS 的平均值（同一机构多份研报只取最新）。研报在**发布当日即视为可见**（日频策略次日开盘成交，不构成未来函数） |
+| 覆盖分析师数 | 截至当日、近 180 天内对该股该年度发布过预测的机构数 |
+| 预期修正 | `consensus(t) / consensus(t − N 日) − 1`，默认 N=30 / 90 |
+| 盈利超预期 | 实际 EPS − 一致预期 EPS（需与财务数据对齐，**尚未实现**） |
+
+> 上线门槛同因子：先过 `research/factor_eval.py`；因覆盖窄，评估时必须同时报告覆盖率与「仅覆盖样本」的偏差风险。
+
+### 2.11 财务原始科目域（data/store_finstmt.py，2026-12-20 新增）
+
+**为什么需要新层**：2.3 的 fundamental 域存的是东财/BaoStock 的**财务分析比率**（ROE、净利率、各周转率等），
+2026-12-20 实测只有 **11 个季度（2024Q1 起）**，且没有任何绝对值科目——没有营收规模、没有资本开支、
+没有单季同比。因此营收体量、资本开支率、自由现金流、单季增速、盈利超预期这些都无从算起。
+为不破坏既有 5 个 `data_type` 的契约，原始科目另起一层，不改 fundamental 域。
+
+**来源与限制**（2026-12-20 实测）：Tushare，**必须逐只股票调用**（按报告期全市场取需要 `ts_code`，当前积分档不允许），
+实测约 250 次/分钟，三张表 × 约 5200 只 ≈ 62 分钟，因此下载必须**可断点续跑**。
+
+| `data_type` | 接口 | 字段（单位：元 / %） | 口径 |
+|---|---|---|---|
+| `income` | `income` | `total_revenue`（营业总收入）, `revenue`（营业收入）, `n_income_attr_p`（归母净利润）, `operate_profit` | 累计值（年初至今） |
+| `cashflow` | `cashflow` | `n_cashflow_act`（经营活动现金流净额）, `c_pay_acq_const_fiolta`（购建固定资产、无形资产和其他长期资产支付的现金） | 累计值 |
+| `fina` | `fina_indicator` | `q_netprofit_yoy`, `q_sales_yoy`（**单季**归母净利润 / 营收同比，%）、`ebitda`, `roe_waa`, `netprofit_margin` | `q_*` 为单季口径，其余为累计口径 |
+
+每行都带 `ann_date`（公告日）、`f_ann_date`（实际公告日）、`update_flag`（0=原始报表，1=调整后报表）。
+**同一报告期可能有多行**（更正公告会新增一行），存储不去重这些版本，由读取方按需选择。
+
+```python
+import data.store_finstmt as store_fs
+
+store_fs.save(code, df, data_type) -> None                       # 按 (end_date, ann_date, update_flag) 去重
+store_fs.load(code, data_type, as_of=None) -> Optional[DataFrame]
+store_fs.exists(code, data_type) -> bool
+store_fs.last_date(code, data_type) -> Optional[str]              # 最新报告期
+store_fs.list_codes(data_type) -> list
+
+from data.downloader_finstmt import FinstmtDownloader
+FinstmtDownloader(pro).update_db(codes=None, start="20210101")    # 断点续跑，返回 updated/skipped/failed
+```
+
+**时点正确性（point-in-time）**：`load(..., as_of="2026-08-01")` 对每个报告期只返回**当时可见的版本**——
+取 `ann_date <= as_of` 中公告日最晚的一行；公告日相同时取调整后版本（`update_flag=1`）。
+这样在更正公告发布之前，读到的是更正前的数值，不会把「后来才知道的数」泄露回过去。
+`as_of=None` 返回每个报告期的最新版本。
+
+**衍生指标**（`research/finstmt.py`，研究轨）：
+
+| 指标 | 定义 | 注意 |
+|---|---|---|
+| 单季值 | 一季度 = 累计值；其余季度 = 本期累计 − 上一季度累计（同一会计年度内） | 上一季缺失则为 NaN，不跨年相减 |
+| 资本开支率 | `c_pay_acq_const_fiolta / total_revenue` | 两者同为累计口径可直接相除；**有明显季节性**，应比较同期或滚动四季，不要跨季度直接比 |
+| 自由现金流 | `n_cashflow_act − c_pay_acq_const_fiolta` | 累计口径 |
+
+> 仍缺：资产负债表原始科目（有息负债、商誉、存货等）；盈利超预期（SUE）需与分析师预期按公告日对齐，未实现。
+
+### 2.9 代码映射公共工具（data/symbols.py）
+
+项目内部主键是 6 位纯数字；对外接口需要带交易所后缀的 `ts_code`。2026-12-20 之前该映射散落在 8 个文件且规则
+不一致（例如 `92xxxx` 北交所代码：`downloader_tushare` 归 BJ，`downloader_moneyflow`/`downloader_events`/`fetcher` 归 SH 或 SZ）。
+现统一到 `data/symbols.py`，**新增代码一律引用本模块，禁止再手写 `startswith` 规则**。
+
+```python
+from data.symbols import norm_code6, stock_ts_code, fund_ts_code, index_ts_code, hk_ts_code, to_ts_code
+```
+
+| 函数 | 规则 | 示例 |
+|---|---|---|
+| `norm_code6(code)` | 去交易所后缀与空白，返回纯代码 | `"600519.SH"` → `"600519"` |
+| `stock_ts_code(code)` | A 股：`6`→SH；`4`/`8`/`92`→BJ；其余 `9`→SH（B 股）；其余→SZ | `920819`→`.BJ`，`900957`→`.SH`，`000001`→`.SZ` |
+| `fund_ts_code(code)` | 场内基金：`15`/`16`/`18`→SZ，其余→SH | `159516`→`.SZ`，`510300`→`.SH` |
+| `index_ts_code(code)` | 指数：`0`/`8`/`9` 开头→SH，其余→SZ（沿用既有规则） | `000300`→`.SH`，`399006`→`.SZ` |
+| `hk_ts_code(code)` | 港股：5 位数字补齐 → `.HK` | `700`→`00700.HK` |
+
+- 已带后缀的输入原样返回（后缀转大写），便于幂等调用。
+- 已知局限：中证系列指数（`93xxxx`/`95xxxx` 等）在 Tushare 使用 `.CSI` 后缀，`index_ts_code` 尚未区分，沿用既有行为；
+  `fetcher.py` 的 `_get_daily_tushare` 仍保留旧规则，待其单测补齐后再切换。
+
 ---
 
 ## 三、下载器接口
@@ -413,9 +588,11 @@ dl.refresh_recent(days=5, types=["stock"], codes=None) -> dict  # force 覆盖�
 > `_settled_end` 在 16:00 前把目标日回退到上一交易日；每日脚本以启动时刻快照 `TARGET_TRADE_DATE`
 > 传给 K 线与 moneyflow，整轮运行不因跨过收盘而切换目标日。
 > 另有 CLI `repair-kline --days N [--types ...] [--codes ...]` 强制刷新最近 K 线。
+> `backfill-valuation [--codes ...] [--start 2024-01-02]`（2026-12-20）：为存量 K 线补 `daily_basic` 的股息率与市值列，
+> 只填充空值、逐只处理、失败跳过并计数，可重复执行。
 
 数据源映射：
-- stock：`pro_bar(adj='hfq')` + `daily_basic`（pe/pb/ps/turn）
+- stock：`pro_bar(adj='hfq')` + `daily_basic`（pe/pb/ps/turn + 2026-12-20 起的 dv_ratio/dv_ttm/total_mv/circ_mv）
 - index：`index_daily`，preclose 由 `close.shift(1)` 补
 - ETF：`pro_bar(asset='FD', adj=None)`，不复权
 
@@ -567,7 +744,7 @@ fetcher.get_financial(code) -> DataFrame
 
 ### 已完成（接口已实现并执行）
 
-moneyflow 域 `stock` / `margin` / `top_list` / `top_inst` / `block_trade` / `hk_hold` / `industry` / `market` / `northbound`；macro 域全部 14 项（`cny_usd` / `shrongji` / `vix` / `dxy` / `oil_wti` / `copper_lme` / `sp500` / `hsi` / `fed_rate` / `us_bond_yield` 等，含 `bond_yield` 内的美债字段）；events 域 E1 日历 + E2 减持/增持/质押/分红/**回购** + E3 结构；**港股 K 线下载器 `downloader_hk.py`（`init-hk`/`update-hk`，港股通标的优先，AKShare Sina 主源）**。
+moneyflow 域 `stock` / `margin` / `top_list` / `top_inst` / `block_trade` / `hk_hold` / `industry` / `market` / `northbound`；macro 域全部 16 项（`cny_usd` / `shrongji` / `vix` / `dxy` / `oil_wti` / `copper_lme` / `sp500` / `hsi` / `fed_rate` / `us_bond_yield` 等，含 `bond_yield` 内的美债字段；2026-12-20 新增 `credit_spread` / `lpr` / `shibor`）；events 域 E1 日历 + E2 减持/增持/质押/分红/**回购** + E3 结构；**港股 K 线下载器 `downloader_hk.py`（`init-hk`/`update-hk`，港股通标的优先，AKShare Sina 主源）**。
 
 ### 待下载（仍未实现下载器或未接入）
 
