@@ -478,12 +478,41 @@ store_events.load_market_shocks(date: str = None) -> list[dict]   # 可按 date 
 |---|---|---|
 | event_id | str | 唯一标识 |
 | code | str | 股票代码 |
-| event_type | str | reduce / increase / pledge / dividend / **buyback** / restructure |
-| date | str | 事件发生/公告日期 |
+| event_type | str | reduce / increase / pledge / dividend / **buyback** / restructure / **unlock**（限售股解禁）/ **forecast**（业绩预告） |
+| date | str | 事件发生/公告日期；解禁为解禁日，业绩预告为公告日 |
+| end_date | str | 事件结束日期（分红为除权除息日；解禁、业绩预告为 None） |
 | detail | dict | 结构化参数（如减持数量、价格区间） |
 | source | str | tushare / nlp |
 | phase | int | 1=结构化接口，2=NLP 解析 |
 | nlp_confidence | float | NLP 解析置信度（Phase 2 填充） |
+
+**E2 新增事件类型（2026-12-20，来源均为 Tushare，字段名已对照接口实测）：**
+
+| 事件 | event_type | event_id | detail 字段 | 抓取方式 |
+|---|---|---|---|---|
+| 限售股解禁 | `unlock` | `unlock_{ts_code}_{解禁日}` | `ann_date`、`float_share`（合计，股）、`float_ratio`（合计，%）、`share_types`（去重列表）、`holder_count`、`top_holders`（按解禁股数排序的前 5 个股东名） | `share_float` 按公告日分段抓取（新公告）+ 按解禁日逐日刷新未来 30 天 |
+| 业绩预告 | `forecast` | `forecast_{ts_code}_{公告日}_{报告期}` | `report_period`、`type`（预增/预减/扭亏/首亏/续亏/续盈/略增/略减/不确定）、`p_change_min`、`p_change_max`（%）、`net_profit_min`、`net_profit_max`（万元）、`last_parent_net`、`first_ann_date`、`update_flag`、`summary`、`change_reason`（超过 300 字截断） | `forecast` 按公告日逐日抓取 |
+
+- **解禁按股票和解禁日聚合**：接口一行对应一个股东，同一只股票同一天有多行；`float_share`、`float_ratio`
+  取各股东之和，`holder_count` 为行数。
+  - **聚合前先去重**：同一笔解禁会随不同公告重复出现（首次公告与临期公告各一行）。实测 301459 的
+    2024-06-13 解禁不去重时占比算成 149.8%。去重键为「股票 + 解禁日 + 股东 + 股数 + 股份类型」，保留最早的公告日。
+  - `float_ratio` 是按**解禁当时**的总股本计算的，不是按当前总股本。寒武纪 2024-01-02 解禁占比 36.04%，
+    用当时总股本 4.17 亿股计算为 35.96%，用当前总股本 6.29 亿股计算只有 23.88%。
+- **业绩预告必须按自然日抓取**：接口只接受单个公告日或单只股票，不接受日期区间；周六也有公告
+  （实测 2026-01-31 为 633 行），所以不能用交易日历。
+- **业绩预告的断点**：`data/events/_sync_meta.json` 记录已完整抓取到的公告日（`forecast_done`）。
+  增量更新从该日期的下一天抓到目标日，连续成功的最后一天成为新的断点；某一天失败时断点停在它前一天。
+  首次运行没有断点，按更新范围的起始日抓起。
+- 指定股票逐只更新时，解禁取该股全部记录并保留最新 10 条（按解禁日），业绩预告保留最新 10 条（按公告日）。
+- 查询接口（`data/store_events.py`）：
+  `upcoming_unlocks(code, as_of=None, within_days=30)` 返回 `as_of` 起 `within_days` 天内的解禁事件；
+  `latest_forecast(code)` 返回最新一条业绩预告；
+  `has_negative_forecast(code, within_days=90)` 判断近 `within_days` 天内是否有类型为
+  预减/首亏/续亏，或净利润上限为负的预告。
+- **单次查询最多返回 10000 行**（实测：按股票查询 301459 返回正好 10000 行；按解禁日查询单日 5692 行）。
+  行数被截断时接口不报错。全市场更新按解禁日逐日查询，目前单日行数远低于上限；按股票查询
+  战略配售对象极多的新股时可能不完整。
 
 **E3 突发事件字段：**
 

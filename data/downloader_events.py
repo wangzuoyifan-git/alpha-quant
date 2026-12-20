@@ -2,7 +2,7 @@
 data/downloader_events.py — 事件数据下载器
 
 E1 定期事件日历：按规则自动生成全年事件日历
-E2 企业事件：通过 Tushare 接口下载减持/质押/分红数据
+E2 企业事件：通过 Tushare 接口下载减持/质押/分红/回购/解禁/业绩预告数据
 """
 import logging
 import threading
@@ -481,6 +481,86 @@ def _dividend_events_from_df(df) -> list:
     return events
 
 
+def _unlock_events_from_df(df) -> list:
+    """限售股解禁 (Tushare share_float)：一行一个股东，按「股票 + 解禁日」聚合为一条事件。"""
+    events = []
+    if df is None or df.empty:
+        return events
+    df = df.copy()
+    df["float_date"] = df["float_date"].map(_fmt_date)
+    df = df[df["float_date"].notna() & df["ts_code"].notna()]
+    # 同一笔解禁会随不同公告重复出现（如首次公告与临期公告各一行），求和前必须去重，否则占比翻倍
+    key = ["ts_code", "float_date", "holder_name", "float_share", "share_type"]
+    df = df.sort_values("ann_date").drop_duplicates(subset=key, keep="first")
+    for (ts_code, float_date), g in df.groupby(["ts_code", "float_date"], sort=False):
+        ts_code = str(ts_code)
+        ann_dates = [d for d in g["ann_date"].map(_fmt_date) if d]
+        shares = pd.to_numeric(g["float_share"], errors="coerce").fillna(0.0)
+        ratios = pd.to_numeric(g["float_ratio"], errors="coerce").fillna(0.0)
+        holders = (pd.DataFrame({"name": g["holder_name"].astype(str), "share": shares})
+                   .sort_values("share", ascending=False)["name"].tolist())
+        events.append({
+            "event_id": f"unlock_{ts_code}_{float_date.replace('-', '')}",
+            "code": ts_code.split(".")[0],
+            "event_type": "unlock",
+            "date": float_date,
+            "end_date": None,
+            "detail": {
+                "ann_date": min(ann_dates) if ann_dates else None,
+                "float_share": float(shares.sum()),
+                "float_ratio": float(ratios.sum()),
+                "share_types": sorted({str(t) for t in g["share_type"].dropna() if str(t)}),
+                "holder_count": int(len(g)),
+                "top_holders": holders[:5],
+            },
+            "source": "tushare",
+            "phase": 1,
+        })
+    return events
+
+
+_FORECAST_TEXT_LIMIT = 300      # change_reason 原因说明较长，超出部分截断
+
+
+def _forecast_events_from_df(df) -> list:
+    """业绩预告 (Tushare forecast)。净利润字段的单位是万元，原样保存。"""
+    events = {}
+    if df is None or df.empty:
+        return []
+    for _, row in df.iterrows():
+        ts_code = str(row.get("ts_code") or "")
+        ann_date = _fmt_date(row.get("ann_date"))
+        period = _fmt_date(row.get("end_date"))
+        if not ts_code or not ann_date or not period:
+            continue
+        change_reason = str(row.get("change_reason") or "") if pd.notna(row.get("change_reason")) else ""
+        # 同一股票、同一公告日、同一报告期可能有多行（修正），保留最后一行
+        eid = f"forecast_{ts_code}_{ann_date.replace('-', '')}_{period.replace('-', '')}"
+        events[eid] = {
+            "event_id": eid,
+            "code": ts_code.split(".")[0],
+            "event_type": "forecast",
+            "date": ann_date,
+            "end_date": None,
+            "detail": {
+                "report_period": period,
+                "type": str(row.get("type") or "") if pd.notna(row.get("type")) else "",
+                "p_change_min": _fmt_float(row.get("p_change_min")),
+                "p_change_max": _fmt_float(row.get("p_change_max")),
+                "net_profit_min": _fmt_float(row.get("net_profit_min")),
+                "net_profit_max": _fmt_float(row.get("net_profit_max")),
+                "last_parent_net": _fmt_float(row.get("last_parent_net")),
+                "first_ann_date": _fmt_date(row.get("first_ann_date")),
+                "update_flag": str(row.get("update_flag") or "") if pd.notna(row.get("update_flag")) else "",
+                "summary": str(row.get("summary") or "") if pd.notna(row.get("summary")) else "",
+                "change_reason": change_reason[:_FORECAST_TEXT_LIMIT],
+            },
+            "source": "tushare",
+            "phase": 1,
+        }
+    return list(events.values())
+
+
 def _limit_per_code(events: list, max_records: int) -> list:
     """每只股票只保留最新 max_records 条（与逐只路径口径一致）。"""
     if max_records <= 0:
@@ -500,17 +580,72 @@ def _merge_events(by_code: dict, events: list) -> None:
         by_code[e["code"]].append(e)
 
 
+def _collect_unlock_batch(pro, start: str, end: str, today: str) -> tuple:
+    """限售股解禁：按公告日抓 [start, end] 的新公告，再按解禁日逐日刷新未来 30 天。返回 (事件, 失败次数)。"""
+    by_id: dict = {}
+    fails = 0
+    for s, e in _week_segments(start, end):
+        try:
+            df = _api_call(pro.share_float, "share_float",
+                           start_date=_digits(s), end_date=_digits(e))
+            for ev in _unlock_events_from_df(df):
+                by_id[ev["event_id"]] = ev
+        except Exception as ex:
+            logger.warning(f"解禁批量 {s}~{e} 失败: {ex}")
+            fails += 1
+    if today:
+        horizon = (_parse(today) + timedelta(days=29)).strftime(_FMT_DASH)     # 含今天共 30 天
+        for day in _iter_days(today, horizon):
+            try:
+                df = _api_call(pro.share_float, "share_float", float_date=_digits(day))
+                for ev in _unlock_events_from_df(df):
+                    by_id[ev["event_id"]] = ev
+            except Exception as ex:
+                logger.warning(f"解禁刷新 解禁日 {day} 失败: {ex}")
+                fails += 1
+    return list(by_id.values()), fails
+
+
+def _collect_forecast_batch(pro, start: str, end: str) -> tuple:
+    """业绩预告：按公告日逐日抓取（自然日），从断点的下一天开始。返回 (事件, 失败次数)。
+
+    接口只接受单个公告日，周六也有公告，所以不能按交易日抓。断点必须连续：
+    某一天失败就停止，断点停在最后一个成功的日子，下次从这里继续。
+    """
+    from data.store_events import save_sync_meta, sync_meta
+    done = sync_meta().get("forecast_done")
+    cur = start
+    if done:
+        nxt = (_parse(done) + timedelta(days=1)).strftime(_FMT_DASH)
+        cur = max(start, nxt)
+    events, last_ok, fails = [], None, 0
+    for day in _iter_days(cur, end):
+        try:
+            df = _api_call(pro.forecast, "forecast", ann_date=_digits(day))
+            events += _forecast_events_from_df(df)
+            last_ok = day
+        except Exception as ex:
+            logger.warning(f"业绩预告 {day} 失败，断点停在 {last_ok or '起点之前'}: {ex}")
+            fails += 1
+            break
+    if last_ok:
+        save_sync_meta({"forecast_done": last_ok})
+    return events, fails
+
+
 def _collect_corp_events_batch(pro, start: str, end: str,
                                pledge_limit: int, dividend_limit: int,
-                               repurchase_limit: int):
+                               repurchase_limit: int,
+                               today: Optional[str] = None):
     """按日期批量拉取全市场企业事件，返回 ({code: [events]}, 统计)。
 
     替代逐只 4 接口 × ~5500 只的调用（~2.2 万次），改为：
       减持 按月 / 回购 按周(单次上限 2000 行) / 质押 逐日探测 end_date /
-      分红 按交易日；合计约百余次调用。
+      分红 按交易日 / 解禁 按公告日分段 + 未来 30 天逐日 / 业绩预告 按自然日（有断点）。
+    today 是「今天」（YYYY-MM-DD），用于确定解禁刷新窗口；默认取当前日期。
     """
     by_code: dict = defaultdict(list)
-    stats = {"reduce": 0, "pledge": 0, "dividend": 0, "buyback": 0, "fail": 0}
+    stats = {"reduce": 0, "pledge": 0, "dividend": 0, "buyback": 0, "unlock": 0, "forecast": 0, "fail": 0}
 
     _log("  E2 批量: 减持（按月）...")
     for s, e in _month_segments(start, end):
@@ -564,6 +699,21 @@ def _collect_corp_events_batch(pro, start: str, end: str,
     _merge_events(by_code, dividend_events)
     stats["dividend"] = len(dividend_events)
 
+    today = today or datetime.now()
+    if hasattr(today, "strftime"):
+        today = today.strftime(_FMT_DASH)
+    _log("  E2 批量: 解禁（公告日分段 + 未来 30 天逐日刷新）...")
+    unlock_events, fails = _collect_unlock_batch(pro, start, end, today)
+    _merge_events(by_code, unlock_events)
+    stats["unlock"] = len(unlock_events)
+    stats["fail"] += fails
+
+    _log("  E2 批量: 业绩预告（按自然日，自断点起）...")
+    forecast_events, fails = _collect_forecast_batch(pro, start, end)
+    _merge_events(by_code, forecast_events)
+    stats["forecast"] = len(forecast_events)
+    stats["fail"] += fails
+
     return by_code, stats
 
 
@@ -573,7 +723,7 @@ def _download_corp_events_per_stock(pro, codes: list, start: str, end: str,
     """指定股票逐只下载（带限流；4 个接口全部计入失败统计）。"""
     from data.store_events import save_corp_events
 
-    result = {"reduce": 0, "pledge": 0, "dividend": 0, "buyback": 0, "fail": 0}
+    result = {"reduce": 0, "pledge": 0, "dividend": 0, "buyback": 0, "unlock": 0, "forecast": 0, "fail": 0}
     total = len(codes)
     for i, ts_code in enumerate(codes):
         code6 = ts_code.split(".")[0]
@@ -583,6 +733,8 @@ def _download_corp_events_per_stock(pro, codes: list, start: str, end: str,
             ("buyback", lambda c=ts_code: _fetch_repurchase(c, start, end, repurchase_limit)),
             ("pledge", lambda c=ts_code: _fetch_pledge(c, pledge_limit)),
             ("dividend", lambda c=ts_code: _fetch_dividend(c, dividend_limit)),
+            ("unlock", lambda c=ts_code: _fetch_unlock(c)),
+            ("forecast", lambda c=ts_code: _fetch_forecast(c)),
         ):
             try:
                 ev = fn()
@@ -596,14 +748,15 @@ def _download_corp_events_per_stock(pro, codes: list, start: str, end: str,
             save_corp_events(code6, events)
         if (i + 1) % 100 == 0 or (i + 1) == total:
             _log(f"  E2进度: {i+1}/{total}  减持{result['reduce']} 质押{result['pledge']} "
-                 f"分红{result['dividend']} 回购{result['buyback']} 失败{result['fail']}")
+                 f"分红{result['dividend']} 回购{result['buyback']} 解禁{result['unlock']} "
+                 f"预告{result['forecast']} 失败{result['fail']}")
     return result
 
 
 def download_all_corp_events(codes: list = None,
                               start: str = "2024-01-01",
                               end: str = None) -> dict:
-    """下载企业事件：减持/质押/分红/回购。
+    """下载企业事件：减持/质押/分红/回购/解禁/业绩预告。
 
     codes=None 时按日期批量（一次覆盖全市场，约百余次调用）；
     指定 codes 时逐只补齐（带每接口限流）。
@@ -707,6 +860,20 @@ def _fetch_dividend(ts_code: str, max_records: int = 20) -> list:
         return []
     df = df.sort_values("ann_date", ascending=False).head(max_records)
     return _dividend_events_from_df(df)
+
+
+def _fetch_unlock(ts_code: str, max_records: int = 10) -> list:
+    """限售股解禁 (Tushare share_float)，保留解禁日最新的 max_records 条。"""
+    pro = _get_pro()
+    events = _unlock_events_from_df(_api_call(pro.share_float, "share_float", ts_code=ts_code))
+    return sorted(events, key=lambda e: e["date"], reverse=True)[:max_records]
+
+
+def _fetch_forecast(ts_code: str, max_records: int = 10) -> list:
+    """业绩预告 (Tushare forecast)，保留公告日最新的 max_records 条。"""
+    pro = _get_pro()
+    events = _forecast_events_from_df(_api_call(pro.forecast, "forecast", ts_code=ts_code))
+    return sorted(events, key=lambda e: e["date"], reverse=True)[:max_records]
 
 
 def init_events(year: int = None) -> None:

@@ -15,6 +15,8 @@ BASE_DIR.mkdir(parents=True, exist_ok=True)
 E1_CALENDAR_FILE = BASE_DIR / "calendar.json"
 E2_CORP_DIR = BASE_DIR / "corporate"
 E3_SHOCK_DIR = BASE_DIR / "market_shock"
+# 增量抓取的断点记录（如业绩预告已抓到哪一天）
+SYNC_META_FILE = BASE_DIR / "_sync_meta.json"
 E2_CORP_DIR.mkdir(parents=True, exist_ok=True)
 E3_SHOCK_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -129,6 +131,76 @@ def has_pledge_risk(code: str, threshold: float = 50.0) -> bool:
     pledges.sort(key=lambda e: e.get("date", ""), reverse=True)
     ratio = pledges[0].get("detail", {}).get("pledge_ratio", 0.0)
     return float(ratio) >= threshold
+
+
+def _as_date(date: Optional[str]):
+    from datetime import datetime
+    return datetime.strptime(date, "%Y-%m-%d").date() if date else datetime.now().date()
+
+
+def upcoming_unlocks(code: str, as_of: str = None, within_days: int = 30) -> List[dict]:
+    """返回 as_of 起 within_days 天内（含两端）解禁的事件，按解禁日升序。
+
+    解禁事件的 date 是解禁日，所以这条查询给出的是未来的供给压力，而不是已发生的事。
+    """
+    from datetime import timedelta
+    start = _as_date(as_of)
+    end = start + timedelta(days=within_days)
+    out = []
+    for e in load_corp_events(code):
+        if e.get("event_type") != "unlock":
+            continue
+        d = _as_date(e["date"])
+        if start <= d <= end:
+            out.append(e)
+    return sorted(out, key=lambda e: e["date"])
+
+
+def latest_forecast(code: str) -> Optional[dict]:
+    """返回最新一条业绩预告，没有则返回 None。"""
+    evs = [e for e in load_corp_events(code) if e.get("event_type") == "forecast"]
+    return max(evs, key=lambda e: e["date"]) if evs else None
+
+
+_NEGATIVE_FORECAST_TYPES = ("预减", "首亏", "续亏")
+
+
+def has_negative_forecast(code: str, as_of: str = None, within_days: int = 90) -> bool:
+    """近 within_days 天内是否有偏负面的业绩预告。
+
+    满足任一条件即算：类型为预减/首亏/续亏，或净利润上限为负（类型是「不确定」时也要能识别亏损）。
+    """
+    from datetime import timedelta
+    end = _as_date(as_of)
+    start = end - timedelta(days=within_days)
+    for e in load_corp_events(code):
+        if e.get("event_type") != "forecast":
+            continue
+        if not start <= _as_date(e["date"]) <= end:
+            continue
+        d = e.get("detail", {})
+        top = d.get("net_profit_max")
+        if d.get("type") in _NEGATIVE_FORECAST_TYPES or (top is not None and float(top) < 0):
+            return True
+    return False
+
+
+# ---- 同步断点
+
+def sync_meta() -> dict:
+    """各接口的增量抓取断点；文件不存在时返回空字典（表示没有断点，从更新范围起点抓起）。"""
+    if not SYNC_META_FILE.exists():
+        return {}
+    with open(SYNC_META_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_sync_meta(meta: dict) -> None:
+    """合并写入断点记录。"""
+    merged = sync_meta()
+    merged.update(meta)
+    with open(SYNC_META_FILE, "w", encoding="utf-8") as f:
+        json.dump(merged, f, ensure_ascii=False, indent=2)
 
 
 # ═══════════════════════════════════════════════════════════════

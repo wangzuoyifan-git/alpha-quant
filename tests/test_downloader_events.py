@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -106,6 +107,21 @@ class _BatchPro:
 
     def trade_cal(self, **kw):
         return pd.DataFrame({"cal_date": ["20260901", "20260902", "20260903"]})
+
+    # 新增类型（解禁/业绩预告）在这里返回空表，构造逻辑见 test_events_unlock_forecast.py
+    def share_float(self, **kw):
+        return pd.DataFrame()
+
+    def forecast(self, **kw):
+        return pd.DataFrame()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_sync_meta(tmp_path, monkeypatch):
+    """业绩预告的断点文件写到临时目录，不碰真实事件库。"""
+    import data.store_events as se
+    monkeypatch.setattr(se, "SYNC_META_FILE", tmp_path / "_sync_meta.json")
+    return tmp_path
 
 
 class TestEventBuilders:
