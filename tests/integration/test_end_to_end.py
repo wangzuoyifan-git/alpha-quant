@@ -57,7 +57,7 @@ class TestEndToEnd:
         proj = Path(__file__).parent.parent.parent
         # 只运行 scan 帮助，不执行真正扫描
         result = subprocess.run(
-            ["venv/bin/python3", "main.py", "scan", "--help"],
+            [sys.executable, "main.py", "scan", "--help"],
             cwd=str(proj), capture_output=True, text=True, timeout=15,
         )
         assert result.returncode == 0, result.stderr
@@ -67,18 +67,19 @@ class TestEndToEnd:
         import subprocess
         proj = Path(__file__).parent.parent.parent
         result = subprocess.run(
-            ["venv/bin/python3", "main.py", "orders"],
+            [sys.executable, "main.py", "orders"],
             cwd=str(proj), capture_output=True, text=True, timeout=15,
         )
         assert result.returncode == 0, result.stderr
 
+    @pytest.mark.timeout(120)
     def test_cli_dbstats_command_runs(self):
-        """CLI dbstats 命令可执行"""
+        """CLI dbstats 命令可执行（全市场逐文件统计，实测约 36s，放宽至模块默认之上）"""
         import subprocess
         proj = Path(__file__).parent.parent.parent
         result = subprocess.run(
-            ["venv/bin/python3", "main.py", "dbstats"],
-            cwd=str(proj), capture_output=True, text=True, timeout=60,
+            [sys.executable, "main.py", "dbstats"],
+            cwd=str(proj), capture_output=True, text=True, timeout=110,
         )
         # dbstats 统计全市场数据可能较慢，只验证不报错
         assert result.returncode == 0 or "error" not in result.stderr.lower()

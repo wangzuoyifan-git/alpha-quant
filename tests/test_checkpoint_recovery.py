@@ -13,6 +13,16 @@ import tempfile
 import shutil
 
 
+def _close_checkpointer(checkpointer):
+    """释放 checkpointer 持有的 SQLite 连接（Windows 不允许删除被占用的文件）"""
+    conn = getattr(checkpointer, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 class TestCheckpointerFactory:
     """NT-L3-02: Checkpointer 工厂降级测试（AC15）"""
 
@@ -23,12 +33,14 @@ class TestCheckpointerFactory:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.sqlite"
             checkpointer = make_checkpointer(str(db_path))
-
-            # 应返回 checkpointer 实例
-            assert checkpointer is not None
-            # 应有 get 方法（checkpointer 接口）
-            assert hasattr(checkpointer, "get")
-            assert hasattr(checkpointer, "put")
+            try:
+                # 应返回 checkpointer 实例
+                assert checkpointer is not None
+                # 应有 get 方法（checkpointer 接口）
+                assert hasattr(checkpointer, "get")
+                assert hasattr(checkpointer, "put")
+            finally:
+                _close_checkpointer(checkpointer)
 
     def test_make_checkpointer_fallback_on_import_error(self, monkeypatch):
         """测试 sqlite 不可用时降级 InMemorySaver，不抛异常（AC15）"""
@@ -93,11 +105,13 @@ class TestBuildWorkflowBackwardCompat:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "test.sqlite"
             checkpointer = make_checkpointer(str(db_path))
+            try:
+                graph = build_workflow(checkpointer=checkpointer)
 
-            graph = build_workflow(checkpointer=checkpointer)
-
-            assert graph is not None
-            assert callable(graph.invoke)
+                assert graph is not None
+                assert callable(graph.invoke)
+            finally:
+                _close_checkpointer(checkpointer)
 
 
 class TestCheckpointRecovery:
@@ -119,32 +133,35 @@ class TestCheckpointRecovery:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "checkpoint.sqlite"
             checkpointer = make_checkpointer(str(db_path))
-            graph = build_workflow(checkpointer=checkpointer)
-
-            thread_id = "test_thread_001"
-            config = {"configurable": {"thread_id": thread_id}}
-
-            # 第一次调用：模拟正常运行到某个节点
-            initial_state: WorkflowState = {
-                "date": "2026-06-11",
-                "asset_types": ["stock"],
-                "strategy_keys": None,
-                "log": [],
-            }
-
-            # invoke 会执行到某个节点并保存 checkpoint
-            # 由于完整 workflow 需要真实数据，这里验证 checkpoint 机制本身
-            # 先用简单 state 验证 checkpointer 能保存和读取
             try:
-                result = graph.invoke(initial_state, config=config)
-                # 如果能运行（即使因数据缺失失败），至少验证了 checkpoint 接口可用
-            except Exception as e:
-                # 预期：数据不足会失败，但 checkpoint 应已保存前几个节点
-                pass
+                graph = build_workflow(checkpointer=checkpointer)
 
-            # 验证 checkpoint 文件已创建
-            if str(db_path).endswith(".sqlite"):
-                assert Path(db_path).exists(), "Checkpoint 数据库应已创建"
+                thread_id = "test_thread_001"
+                config = {"configurable": {"thread_id": thread_id}}
+
+                # 第一次调用：模拟正常运行到某个节点
+                initial_state: WorkflowState = {
+                    "date": "2026-06-11",
+                    "asset_types": ["stock"],
+                    "strategy_keys": None,
+                    "log": [],
+                }
+
+                # invoke 会执行到某个节点并保存 checkpoint
+                # 由于完整 workflow 需要真实数据，这里验证 checkpoint 机制本身
+                # 先用简单 state 验证 checkpointer 能保存和读取
+                try:
+                    result = graph.invoke(initial_state, config=config)
+                    # 如果能运行（即使因数据缺失失败），至少验证了 checkpoint 接口可用
+                except Exception as e:
+                    # 预期：数据不足会失败，但 checkpoint 应已保存前几个节点
+                    pass
+
+                # 验证 checkpoint 文件已创建
+                if str(db_path).endswith(".sqlite"):
+                    assert Path(db_path).exists(), "Checkpoint 数据库应已创建"
+            finally:
+                _close_checkpointer(checkpointer)
 
     def test_checkpoint_recovery_after_node_failure(self, monkeypatch):
         """测试节点失败后，用相同 thread_id 重跑能从断点恢复（核心验收）"""
@@ -191,45 +208,48 @@ class TestCheckpointRecovery:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = Path(tmpdir) / "recovery_test.sqlite"
             checkpointer = make_checkpointer(str(db_path))
-            graph = build_workflow(checkpointer=checkpointer)
+            try:
+                graph = build_workflow(checkpointer=checkpointer)
 
-            thread_id = "recovery_test_thread"
-            config = {"configurable": {"thread_id": thread_id}}
+                thread_id = "recovery_test_thread"
+                config = {"configurable": {"thread_id": thread_id}}
 
-            initial_state: WorkflowState = {
-                "date": "2026-06-11",
-                "asset_types": ["stock"],
-                "strategy_keys": None,
-                "log": [],
-            }
+                initial_state: WorkflowState = {
+                    "date": "2026-06-11",
+                    "asset_types": ["stock"],
+                    "strategy_keys": None,
+                    "log": [],
+                }
 
-            # 第一次调用：预期 check_data 失败
-            with pytest.raises(RuntimeError, match="Mock failure"):
-                graph.invoke(initial_state, config=config)
+                # 第一次调用：预期 check_data 失败
+                with pytest.raises(RuntimeError, match="Mock failure"):
+                    graph.invoke(initial_state, config=config)
 
-            # 验证第一次确实调用了 check_data
-            assert call_count["check_data"] == 1
+                # 验证第一次确实调用了 check_data
+                assert call_count["check_data"] == 1
 
-            # 第二次调用：用相同 thread_id，应从 checkpoint 恢复
-            # check_data 应被重试（因为它失败了，checkpoint 应在它之前）
-            # 但如果 checkpoint 正确保存在 check_data 之前，第二次就不会重跑已成功的前置节点
-            # 当前简化场景：check_data 是第一个节点，第二次重跑应成功
-            result2 = graph.invoke(initial_state, config=config)
+                # 第二次调用：用相同 thread_id，应从 checkpoint 恢复
+                # check_data 应被重试（因为它失败了，checkpoint 应在它之前）
+                # 但如果 checkpoint 正确保存在 check_data 之前，第二次就不会重跑已成功的前置节点
+                # 当前简化场景：check_data 是第一个节点，第二次重跑应成功
+                result2 = graph.invoke(initial_state, config=config)
 
-            # 第二次应成功（check_data 第二次调用不抛异常）
-            assert call_count["check_data"] == 2, "check_data 应被调用两次（第一次失败，第二次成功）"
+                # 第二次应成功（check_data 第二次调用不抛异常）
+                assert call_count["check_data"] == 2, "check_data 应被调用两次（第一次失败，第二次成功）"
 
-            # 关键验收：macro_regime 应只被调用一次（第二次invoke时，若check_data成功，后续节点首次执行）
-            # 注意：当前 LangGraph checkpoint 语义是"节点失败时，下次从该节点重试"，
-            # 所以 macro_regime 在第一次未执行（因check_data失败），第二次才首次执行
-            # 因此 macro_regime 应只有 1 次调用
-            assert call_count["macro_regime"] >= 1, "macro_regime 应在第二次 invoke 时被执行"
+                # 关键验收：macro_regime 应只被调用一次（第二次invoke时，若check_data成功，后续节点首次执行）
+                # 注意：当前 LangGraph checkpoint 语义是"节点失败时，下次从该节点重试"，
+                # 所以 macro_regime 在第一次未执行（因check_data失败），第二次才首次执行
+                # 因此 macro_regime 应只有 1 次调用
+                assert call_count["macro_regime"] >= 1, "macro_regime 应在第二次 invoke 时被执行"
 
-            # 验证最终 log 包含两次 check_data 的记录
-            logs = result2.get("log", [])
-            assert any("first call - about to fail" in log for log in logs) or \
-                   any("second call - success" in log for log in logs), \
-                   "日志应反映 check_data 的两次调用"
+                # 验证最终 log 包含两次 check_data 的记录
+                logs = result2.get("log", [])
+                assert any("first call - about to fail" in log for log in logs) or \
+                       any("second call - success" in log for log in logs), \
+                       "日志应反映 check_data 的两次调用"
+            finally:
+                _close_checkpointer(checkpointer)
 
 
 class TestCheckpointStorageLocation:

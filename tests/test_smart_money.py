@@ -307,6 +307,8 @@ class TestConsensus:
         assert r["verdict"] == "资金分歧（对打）"
 
     def test_assess_routes(self, fake_store, monkeypatch):
+        # 冻结「今天」：夹具数据为 2026-04~08 的绝对日期，不冻结会随时间推移滑出窗口
+        monkeypatch.setattr(sma, "_today", lambda: "2026-08-15")
         monkeypatch.setattr(sma, "_sector_of", lambda c: "测试行业")
         fake_store.hk_hold["000001"] = pd.DataFrame(
             {"ratio": [4.0, 4.5]}, index=pd.date_range("2026-05-01", periods=2, freq="MS"))
@@ -399,6 +401,7 @@ class TestBuildProfile:
         assert "# 资金主体行为画像" in md
 
     def test_markdown_includes_hold_days_column(self, fake_store, monkeypatch):
+        monkeypatch.setattr(sma, "_today", lambda: "2026-08-15")  # 冻结「今天」，同上
         monkeypatch.setattr(sma, "PriceCache", lambda: FakePrices())
         monkeypatch.setattr(sma, "_sector_of", lambda c: "测试行业")
         fake_store.top_inst = pd.DataFrame({
