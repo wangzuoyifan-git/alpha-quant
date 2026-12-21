@@ -57,6 +57,8 @@ def test_update_events_codes_normalize(monkeypatch):
 
 def _patch_no_throttle(monkeypatch):
     monkeypatch.setattr(dev, "_api_call", lambda fn, key, **kw: fn(**kw))
+    # 解禁清单取自东方财富接口，离线用例里按「没有解禁」处理，不访问网络
+    monkeypatch.setattr(dev, "_em_lift_stage", lambda flt: pd.DataFrame())
 
 
 class _BatchPro:

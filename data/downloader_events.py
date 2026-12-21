@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 import pandas as pd
+import requests
 
 from data.symbols import stock_ts_code
 
@@ -481,42 +482,68 @@ def _dividend_events_from_df(df) -> list:
     return events
 
 
-def _unlock_events_from_df(df) -> list:
-    """限售股解禁 (Tushare share_float)：一行一个股东，按「股票 + 解禁日」聚合为一条事件。"""
+def _unlock_events_from_em(df) -> list:
+    """限售股解禁：东方财富解禁表一行对应「一只股票的一个解禁日」，直接转成一条事件。
+
+    股数单位是万股。两个比例字段接口返回的是小数（0.3604 表示 36.04%），乘以 100 后以 % 保存，
+    与 Tushare share_float 的 float_ratio 口径一致（见 docs/data.md 2.7 节）。
+    """
     events = []
     if df is None or df.empty:
         return events
-    df = df.copy()
-    df["float_date"] = df["float_date"].map(_fmt_date)
-    df = df[df["float_date"].notna() & df["ts_code"].notna()]
-    # 同一笔解禁会随不同公告重复出现（如首次公告与临期公告各一行），求和前必须去重，否则占比翻倍
-    key = ["ts_code", "float_date", "holder_name", "float_share", "share_type"]
-    df = df.sort_values("ann_date").drop_duplicates(subset=key, keep="first")
-    for (ts_code, float_date), g in df.groupby(["ts_code", "float_date"], sort=False):
-        ts_code = str(ts_code)
-        ann_dates = [d for d in g["ann_date"].map(_fmt_date) if d]
-        shares = pd.to_numeric(g["float_share"], errors="coerce").fillna(0.0)
-        ratios = pd.to_numeric(g["float_ratio"], errors="coerce").fillna(0.0)
-        holders = (pd.DataFrame({"name": g["holder_name"].astype(str), "share": shares})
-                   .sort_values("share", ascending=False)["name"].tolist())
+    for _, row in df.iterrows():
+        code = str(row.get("SECURITY_CODE") or "").split(".")[0]
+        day = _fmt_date(str(row.get("FREE_DATE") or "")[:10])
+        if not code or not day:
+            continue
+        actual = _fmt_float(row.get("CURRENT_FREE_SHARES")) or 0.0
+        planned = _fmt_float(row.get("ABLE_FREE_SHARES")) or 0.0
+        raw_holders = row.get("BATCH_HOLDER_NUM")
+        ratio = _fmt_float(row.get("TOTAL_RATIO"))
+        ratio_of_float = _fmt_float(row.get("FREE_RATIO"))
         events.append({
-            "event_id": f"unlock_{ts_code}_{float_date.replace('-', '')}",
-            "code": ts_code.split(".")[0],
+            "event_id": f"unlock_{stock_ts_code(code)}_{day.replace('-', '')}",
+            "code": code,
             "event_type": "unlock",
-            "date": float_date,
+            "date": day,
             "end_date": None,
             "detail": {
-                "ann_date": min(ann_dates) if ann_dates else None,
-                "float_share": float(shares.sum()),
-                "float_ratio": float(ratios.sum()),
-                "share_types": sorted({str(t) for t in g["share_type"].dropna() if str(t)}),
-                "holder_count": int(len(g)),
-                "top_holders": holders[:5],
+                # 实际解禁数量为 0（延期或未解禁）时取计划数量
+                "float_share": (actual or planned) * 10000,
+                "planned_share": planned * 10000,
+                "float_ratio": None if ratio is None else ratio * 100,
+                "float_ratio_of_float": None if ratio_of_float is None else ratio_of_float * 100,
+                "share_types": [t.strip() for t in str(row.get("FREE_SHARES_TYPE") or "").split(",") if t.strip()],
+                "holder_count": int(raw_holders) if raw_holders is not None and pd.notna(raw_holders) else None,
+                "holders_complete": False,     # 由 Tushare 股东明细补充后更新
+                "top_holders": [],
+                "ann_date": None,
             },
-            "source": "tushare",
+            "source": "eastmoney",
             "phase": 1,
         })
     return events
+
+
+def _unlock_holders_from_df(df) -> dict:
+    """把 Tushare share_float 的股东行整理成 {ts_code: {top_holders, ann_date}}，只用于补充股东明细。
+
+    同一股东会随不同公告各出现一次，股数可能不同（期间发生转增），取最新公告的股数；
+    公告日取最早的。complete 表示当日返回是否完整（未达到 10000 行上限）。
+    """
+    n = 0 if df is None else len(df)
+    out: dict = {"complete": n < UNLOCK_ROW_CAP}
+    if not n:
+        return out
+    df = df.dropna(subset=["ts_code", "holder_name"]).sort_values("ann_date")
+    latest = df.drop_duplicates(subset=["ts_code", "float_date", "holder_name", "share_type"], keep="last")
+    for ts_code, g in latest.groupby("ts_code"):
+        anns = [d for d in df.loc[df["ts_code"] == ts_code, "ann_date"].map(_fmt_date) if d]
+        g = g.assign(share=pd.to_numeric(g["float_share"], errors="coerce").fillna(0.0))
+        g = g.sort_values("share", ascending=False)
+        out[str(ts_code)] = {"top_holders": g["holder_name"].astype(str).tolist()[:5],
+                             "ann_date": min(anns) if anns else None}
+    return out
 
 
 _FORECAST_TEXT_LIMIT = 300      # change_reason 原因说明较长，超出部分截断
@@ -580,29 +607,72 @@ def _merge_events(by_code: dict, events: list) -> None:
         by_code[e["code"]].append(e)
 
 
-def _collect_unlock_batch(pro, start: str, end: str, today: str) -> tuple:
-    """限售股解禁：按公告日抓 [start, end] 的新公告，再按解禁日逐日刷新未来 30 天。返回 (事件, 失败次数)。"""
+UNLOCK_ROW_CAP = 10000      # Tushare share_float 单次查询的行数上限，达到即为被截断
+_EM_LIFT_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+_EM_LIFT_COLS = ("SECURITY_CODE,SECURITY_NAME_ABBR,FREE_DATE,CURRENT_FREE_SHARES,ABLE_FREE_SHARES,"
+                 "FREE_RATIO,TOTAL_RATIO,FREE_SHARES_TYPE,BATCH_HOLDER_NUM")
+_EM_LIFT_NO_DATA = ("9201", "返回数据为空")   # 当天没有解禁时接口返回的 code 和 message
+
+
+def _em_lift_stage(flt: str) -> pd.DataFrame:
+    """查询东方财富「限售解禁」批次表，flt 是过滤表达式，如 (FREE_DATE='2026-12-25')。
+
+    每页 500 行，按页数取全。当天没有解禁时接口返回 success=false 且 message 为「返回数据为空」，
+    这种情况返回空表；其余 success=false 抛错，不能把接口失败当成「没有数据」。
+    """
+    rows, page, pages = [], 1, 1
+    while page <= pages:
+        params = {"sortColumns": "SECURITY_CODE", "sortTypes": "1", "pageSize": "500", "pageNumber": str(page),
+                  "reportName": "RPT_LIFT_STAGE", "filter": flt, "columns": _EM_LIFT_COLS,
+                  "source": "WEB", "client": "WEB"}
+        js = requests.get(_EM_LIFT_URL, params=params, timeout=20).json()
+        if not js.get("success"):
+            if str(js.get("code")) == _EM_LIFT_NO_DATA[0] and js.get("message") == _EM_LIFT_NO_DATA[1]:
+                break
+            raise RuntimeError(f"东方财富解禁表查询失败: {js.get('message')}")
+        res = js.get("result") or {}
+        rows += res.get("data") or []
+        pages = int(res.get("pages") or 0)
+        page += 1
+    return pd.DataFrame(rows)
+
+
+def _collect_unlock_batch(pro, start: str, end: str, today: Optional[str]) -> tuple:
+    """限售股解禁：对 [start, end] 和今天起未来 30 天内的每个解禁日各查一次。返回 (事件, 失败次数)。
+
+    清单和合计数取自东方财富解禁表（每只股票每个解禁日一行）。Tushare share_float 按股东逐行返回，
+    单次 10000 行会被截断，只用来补充前几大股东；它失败时事件照常保留。
+    """
     by_id: dict = {}
     fails = 0
-    for s, e in _week_segments(start, end):
-        try:
-            df = _api_call(pro.share_float, "share_float",
-                           start_date=_digits(s), end_date=_digits(e))
-            for ev in _unlock_events_from_df(df):
-                by_id[ev["event_id"]] = ev
-        except Exception as ex:
-            logger.warning(f"解禁批量 {s}~{e} 失败: {ex}")
-            fails += 1
+    last = end
     if today:
         horizon = (_parse(today) + timedelta(days=29)).strftime(_FMT_DASH)     # 含今天共 30 天
-        for day in _iter_days(today, horizon):
+        last = max(last, horizon)
+    for day in _iter_days(start, last):
+        try:
+            events = _unlock_events_from_em(_em_lift_stage(f"(FREE_DATE='{day}')"))
+        except Exception as ex:
+            logger.warning(f"解禁 解禁日 {day} 查询东方财富解禁表失败: {ex}")
+            fails += 1
+            continue
+        holders: dict = {}
+        if events and pro is not None:
             try:
                 df = _api_call(pro.share_float, "share_float", float_date=_digits(day))
-                for ev in _unlock_events_from_df(df):
-                    by_id[ev["event_id"]] = ev
+                holders = _unlock_holders_from_df(df)
+                if not holders["complete"]:
+                    logger.warning(f"解禁日 {day} 的 Tushare 股东明细达到 {UNLOCK_ROW_CAP} 行上限，"
+                                    "前几大股东不完整（清单和合计数不受影响）")
             except Exception as ex:
-                logger.warning(f"解禁刷新 解禁日 {day} 失败: {ex}")
+                logger.warning(f"解禁 解禁日 {day} 补充股东明细失败: {ex}")
                 fails += 1
+        for ev in events:
+            h = holders.get(ev["event_id"][len("unlock_"):].rsplit("_", 1)[0])
+            if h:
+                ev["detail"].update(top_holders=h["top_holders"], ann_date=h["ann_date"])
+            ev["detail"]["holders_complete"] = bool(h) and holders.get("complete", False)
+            by_id[ev["event_id"]] = ev
     return list(by_id.values()), fails
 
 
@@ -641,7 +711,7 @@ def _collect_corp_events_batch(pro, start: str, end: str,
 
     替代逐只 4 接口 × ~5500 只的调用（~2.2 万次），改为：
       减持 按月 / 回购 按周(单次上限 2000 行) / 质押 逐日探测 end_date /
-      分红 按交易日 / 解禁 按公告日分段 + 未来 30 天逐日 / 业绩预告 按自然日（有断点）。
+      分红 按交易日 / 解禁 按解禁日逐日取东方财富解禁表（更新窗口 + 未来 30 天），Tushare 只补充股东明细/ 业绩预告 按自然日（有断点）。
     today 是「今天」（YYYY-MM-DD），用于确定解禁刷新窗口；默认取当前日期。
     """
     by_code: dict = defaultdict(list)
@@ -702,7 +772,7 @@ def _collect_corp_events_batch(pro, start: str, end: str,
     today = today or datetime.now()
     if hasattr(today, "strftime"):
         today = today.strftime(_FMT_DASH)
-    _log("  E2 批量: 解禁（公告日分段 + 未来 30 天逐日刷新）...")
+    _log("  E2 批量: 解禁（更新窗口内及未来 30 天，按解禁日逐日）...")
     unlock_events, fails = _collect_unlock_batch(pro, start, end, today)
     _merge_events(by_code, unlock_events)
     stats["unlock"] = len(unlock_events)
@@ -863,9 +933,9 @@ def _fetch_dividend(ts_code: str, max_records: int = 20) -> list:
 
 
 def _fetch_unlock(ts_code: str, max_records: int = 10) -> list:
-    """限售股解禁 (Tushare share_float)，保留解禁日最新的 max_records 条。"""
-    pro = _get_pro()
-    events = _unlock_events_from_df(_api_call(pro.share_float, "share_float", ts_code=ts_code))
+    """限售股解禁：取该股在东方财富解禁表中的全部批次，保留解禁日最新的 max_records 条。"""
+    code = ts_code.split(".")[0]
+    events = _unlock_events_from_em(_em_lift_stage(f'(SECURITY_CODE="{code}")'))
     return sorted(events, key=lambda e: e["date"], reverse=True)[:max_records]
 
 
