@@ -343,6 +343,21 @@ FactorDownloader().update_db()
 # 财务比率库补齐：五类都已达到当前应披露的报告期时直接跳过；否则只对未达标的类型做增量更新
 # （只请求本地未达标的股票）。BaoStock 会话在批量请求中途可能失效，下载器会自动重连并补抓。
 # 单步失败不中断后续步骤，收尾校验仍会报告未达标的类型。
+# 与季度脚本互斥：两者写同一批文件但锁是分开的。季度脚本在运行时先等它结束，
+# 超时则跳过（不算失败），下一次每日更新会再补。
+QUARTER_LOCK="${LOG_DIR}/update_quarterly.lock.d"
+QUARTER_WAIT=${UPDATE_QUARTER_WAIT:-3600}
+q_waited=0
+while [ -d "${QUARTER_LOCK}" ] && [ "${q_waited}" -lt "${QUARTER_WAIT}" ]; do
+  if [ "${q_waited}" -eq 0 ]; then
+    echo "[$(date '+%H:%M:%S')] 季度更新正在运行，补齐 A 股财务比率库 最多等待 ${QUARTER_WAIT}s..."
+  fi
+  sleep 30; q_waited=$((q_waited + 30))
+done
+if [ -d "${QUARTER_LOCK}" ]; then
+  echo "[$(date '+%H:%M:%S')] [跳过] 补齐 A 股财务比率库：季度更新仍在运行，等待 ${q_waited}s 后跳过"
+  SKIPPED+=("补齐 A 股财务比率库")
+else
 run_step "补齐 A 股财务比率库（未达标时增量更新）" "${PYTHON}" -c "
 import data.store_fundamental as store_fund
 stale = store_fund.stale_types()
@@ -353,6 +368,7 @@ print('财务比率库未达标的类型:', ', '.join(stale))
 from data.downloader_fundamental import FundamentalDownloader
 FundamentalDownloader().update_db(stale, incremental=True)
 "
+fi
 
 # 收尾校验：核对核心域最新日期是否达到最近交易日（以运行启动日为准）。
 # 这是防止"接口抖动 -> 0 更新 -> 假成功"的最后一道防线。
