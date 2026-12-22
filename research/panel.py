@@ -6,6 +6,7 @@ data/cache/research_panel_{asset}_{start}_{end}.npz，后续秒级加载。
 契约见 research/README.md「面板契约」：
 - end=None 表示「本地数据的最新交易日」，数据推进后缓存自动重建
 - fields 可配置；缓存缺少所请求字段时自动重建
+- 缓存 meta 记录复权口径标记（PRICE_BASIS）；口径变更（递增版本号）或旧缓存无标记时自动失效重建
 - 缓存文件不依赖 allow_pickle
 """
 from __future__ import annotations
@@ -28,6 +29,9 @@ FIELDS = ("open", "high", "low", "close", "volume", "amount",
 DEFAULT_FIELDS = FIELDS + ("turn", "ps_ttm", "pcf_ttm")
 
 _SCHEMA = 3   # 缓存结构版本；旧缓存（无 meta、object 数组、turn 填 0）会被自动重建
+# 复权口径标记（docs/data.md「复权口径统一」）：写入缓存 meta，执行期比对；口径变更时递增版本号，
+# 所有旧缓存自动失效重建（2026-12-22 新增，防止口径已迁移而缓存仍给旧价）
+PRICE_BASIS = "hfq:v1"
 
 
 @dataclass
@@ -97,7 +101,8 @@ def _read_cache(cache: Path, fields: tuple) -> Panel | None:
     try:
         z = np.load(cache, allow_pickle=False)
         meta = json.loads(str(z["meta"]))
-        if meta.get("schema") != _SCHEMA or not set(fields) <= set(meta["fields"]):
+        if (meta.get("schema") != _SCHEMA or meta.get("adj") != PRICE_BASIS
+                or not set(fields) <= set(meta["fields"])):
             return None
         dates = pd.DatetimeIndex(z["dates"])
         codes = [str(c) for c in z["codes"]]
@@ -115,7 +120,7 @@ def _write_cache(cache: Path, panel: Panel, fields: tuple, auto: bool,
         cache,
         dates=np.array(panel.dates, dtype="datetime64[ns]"),
         codes=np.array(panel.codes, dtype="<U16"),
-        meta=np.array(json.dumps({"schema": _SCHEMA, "fields": list(fields),
+        meta=np.array(json.dumps({"schema": _SCHEMA, "adj": PRICE_BASIS, "fields": list(fields),
                                   "end": panel.dates[-1].strftime("%Y-%m-%d")})),
         **arrs,
     )

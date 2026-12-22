@@ -130,6 +130,67 @@ class TestCache:
         assert not z["codes"].dtype.hasobject
 
 
+class TestPriceBasisGuard:
+    """缓存 meta 记录复权口径标记：口径变更 / 旧缓存无标记时自动失效重建（2026-12-22）。"""
+
+    def _meta(self, world):
+        f = next(world["cache"].glob("research_panel_stock_*.npz"))
+        z = np.load(f, allow_pickle=False)
+        return json.loads(str(z["meta"]))
+
+    def test_default_price_basis_is_hfq(self):
+        assert panel.PRICE_BASIS.startswith("hfq")
+
+    def test_cache_meta_records_price_basis(self, world):
+        panel.load_panel()
+        assert self._meta(world).get("adj") == panel.PRICE_BASIS
+
+    def _rewrite_meta(self, world, **updates):
+        f = next(world["cache"].glob("research_panel_stock_*.npz"))
+        z = np.load(f, allow_pickle=False)
+        meta = json.loads(str(z["meta"]))
+        meta.update(updates)
+        arrays = {k: z[k] for k in z.files if k != "meta"}
+        np.savez_compressed(f, meta=np.array(json.dumps(meta)), **arrays)
+
+    def _count_parquet_reads(self, world, monkeypatch):
+        calls = {"n": 0}
+        real = pd.read_parquet
+
+        def counting(path, *a, **kw):
+            if "cn" + str(Path("/")) in str(path) and "meta" not in str(path):
+                calls["n"] += 1
+            return real(path, *a, **kw)
+
+        monkeypatch.setattr(panel.pd, "read_parquet", counting)
+        return calls
+
+    def test_old_cache_without_price_basis_rebuilds(self, world, monkeypatch):
+        """升级前的缓存（meta 无 adj 字段）必须失效重建，不能沿用旧口径价格。"""
+        panel.load_panel()
+        f = next(world["cache"].glob("research_panel_stock_*.npz"))
+        z = np.load(f, allow_pickle=False)
+        meta = json.loads(str(z["meta"]))
+        meta.pop("adj", None)
+        arrays = {k: z[k] for k in z.files if k != "meta"}
+        np.savez_compressed(f, meta=np.array(json.dumps(meta)), **arrays)
+
+        calls = self._count_parquet_reads(world, monkeypatch)
+        p = panel.load_panel()
+        assert calls["n"] > 0, "旧缓存应被判定失效并重建"
+        assert self._meta(world).get("adj") == panel.PRICE_BASIS
+        assert p["close"].loc["2026-12-01", "600519"] == pytest.approx(10.0)
+
+    def test_stale_price_basis_rebuilds(self, world, monkeypatch):
+        """复权口径标记不一致（如旧前复权口径）时同样失效重建。"""
+        panel.load_panel()
+        self._rewrite_meta(world, adj="qfq:v0")
+        calls = self._count_parquet_reads(world, monkeypatch)
+        panel.load_panel()
+        assert calls["n"] > 0
+        assert self._meta(world).get("adj") == panel.PRICE_BASIS
+
+
 class TestFields:
     def test_default_fields_include_turn(self, world):
         p = panel.load_panel(use_cache=False)

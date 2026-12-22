@@ -207,6 +207,10 @@ A股字段：`open, high, low, close, preclose, volume, amount, turn, trade_stat
   转换范围：`Signal.price`、`extra.exit_levels`（stop_loss/take_profit/atr/support/resistance/scale_levels）、
   `extra.key_levels`、`extra.analysis` 的 `price_low_20d`/`price_high_20d`；比例一致（同一缩放因子）。
   数据缺复权因子时返回 1.0（视为原值）并告警，不抛错。`TradeAssistant` 接收到的信号价即原始价。
+- **研究面板缓存带复权口径标记**：`research/panel.py` 的缓存 meta 记录 `adj` 口径标记（`PRICE_BASIS`，
+  当前 `hfq:v1`）。旧缓存无该字段、或口径版本变更（递增 `PRICE_BASIS`）时缓存自动失效重建，
+  避免「数据已迁口径、缓存仍给旧价」的静默错位（2026-12-22 ETF 迁移后即出现此情况，已删旧 ETF 缓存）。
+  以后复权方式/价格单位等口径变更，改 `PRICE_BASIS` 版本号即可让所有面板缓存自动失效。
 
 **每日预检（只告警、不自动删，2026-12-22 接入）**
 

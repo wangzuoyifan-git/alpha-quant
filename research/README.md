@@ -81,7 +81,7 @@ res = evaluate(factor, fwd)                                # IC 均值/ICIR/t、
 > `python main.py portfolio-backtest`；walk-forward / 参数平台为
 > `python main.py walkforward`、`python main.py platform-check`。
 
-## 面板契约（`panel.py`，2026-12-20 修订）
+## 面板契约（`panel.py`，2026-12-20 制定 / 2026-12-22 补充复权口径标记）
 
 `load_panel(start="2024-01-02", end=None, asset_type="stock", fields=None, use_cache=True)`
 
@@ -101,3 +101,7 @@ res = evaluate(factor, fwd)                                # IC 均值/ICIR/t、
 6. **因子窗口按交易日历计算**：某日因子值由「该日往前第 n 个交易日」的数据算出，停牌日价格沿用前值。
    用单只标的「有成交的行」重算会得到不同结果（窗口内有停牌时），两者口径不同，`factor_report.pit_check` 已按日历口径对齐。
 7. 北交所（`4`/`8` 开头）仍被排除，与生产扫描过滤一致。
+8. **缓存记录复权口径标记**（2026-12-22）：缓存 meta 的 `adj` 字段记录生成时的价格口径
+   `PRICE_BASIS`（当前 `hfq:v1`）。口径标记不一致（如旧缓存无该字段，或以后改口径递增版本）时缓存自动失效重建，
+   不再复用旧价——2026-12-22 ETF 前复权→后复权迁移后曾出现缓存仍存前复权价（159516 缓存的 close 仍为 0.573，
+   当时后复权应为 2.291）。**以后数据口径变更（复权方式、价格单位等）只需递增 `PRICE_BASIS` 的版本号，所有旧缓存自动失效。**
