@@ -231,6 +231,13 @@ def cmd_scan(date: str | None = None, asset_types: list | None = None,
         console.print("[yellow]无触发信号[/yellow]")
         return
 
+    # A2 辅助分析先按后复权数据算好，再统一换算为原始价（执行层口径，docs/data.md 2.1）
+    if not codes:
+        from agent_tools.analysis import enrich_signal_objects
+        enrich_signal_objects(signals, date=date)
+    from data.price_adjust import convert_signals_to_raw, raw_scale, scale_exit_levels
+    convert_signals_to_raw(signals, date=date, asset_types=asset_types)
+
     # 为 BUY/WATCH 信号附加操作建议（委托价 + 建议股数）
     from strategies.position_manager import calc_position_size, calc_r_ratio
     from data.portfolio import load_portfolio
@@ -268,6 +275,9 @@ def cmd_scan(date: str | None = None, asset_types: list | None = None,
                             _strat_inst = _st
                             break
                     _el = _strat_inst.compute_exit_levels(_df2.reset_index(), entry_price=float(_df2.iloc[-1]["close"]))
+                    # 策略按后复权计算，展示口径为原始价：按同一比例缩放
+                    _el = scale_exit_levels(
+                        _el, raw_scale(_sig.code, date=_end2, asset_type="stock"))
                     _exit_cache[_sig.code] = _el
             except Exception:
                 pass
@@ -337,9 +347,6 @@ def cmd_scan(date: str | None = None, asset_types: list | None = None,
 
     # 非指定股票模式才推送/持久化
     if not codes:
-        # A2：为信号附加 P0 辅助分析（技术面/资金流/基本面），写入 extra 随信号持久化
-        from agent_tools.analysis import enrich_signal_objects
-        enrich_signal_objects(signals, date=date)
         notifier.send_signals(signals)
         from signals.manager import save_signals
         save_signals(signals, date=date)
@@ -1208,14 +1215,49 @@ def _build_tushare_downloader():
     return TushareKlineDownloader(ts.pro_api(token, timeout=20))
 
 
-def cmd_repair_etf_adj(codes: list | None = None):
-    """回填/刷新 ETF 后复权（基于 Tushare fund_adj）"""
+def cmd_repair_etf_adj(codes: list | None = None, from_qfq: bool = False):
+    """回填/刷新 ETF 后复权（基于 Tushare fund_adj）。
+
+    from_qfq=True 时执行一次性迁移：把旧的前复权 ETF 文件（price × factor / latest）
+    整体乘以最新因子改为后复权（docs/data.md 2.1）。不可重复执行。
+    """
     dl = _build_tushare_downloader()
     if dl is None:
         return
-    result = dl.repair_etf_adjust(codes=codes)
-    print(f"ETF 复权修复完成: {result}")
+    if from_qfq:
+        result = dl.migrate_etf_to_hfq(codes=codes)
+        print(f"ETF 前复权→后复权迁移完成: {result}")
+    else:
+        result = dl.repair_etf_adjust(codes=codes)
+        print(f"ETF 复权修复完成: {result}")
     _check_bulk_result("ETF 复权修复", result)
+
+
+def cmd_repair_hk_adj(codes: list | None = None):
+    """港股存量/全量重抓为新浪后复权 hfq（保留估值列，docs/data.md 2.1）。"""
+    from data.downloader_hk import HKDownloader
+    dl = HKDownloader(connect_only=False)
+    result = dl.repair_hk_adj(codes=codes)
+    print(f"港股后复权重抓完成: 成功={result.get('ok', 0)} 跳过={result.get('skip', 0)} "
+          f"失败={result.get('fail', 0)} 合计={result.get('total', 0)}")
+    if result.get("failed"):
+        print(f"  失败代码: {' '.join(str(c) for c in result['failed'][:30])}")
+    _check_bulk_result("港股后复权重抓", result)
+
+
+def cmd_backfill_adj_factor(codes: list | None = None, start: str = "2024-01-02",
+                            end: str | None = None):
+    """为存量 A 股个股回填 adj_factor 列（Tushare adj_factor，只补列不改行情）。"""
+    dl = _build_tushare_downloader()
+    if dl is None:
+        return
+    result = dl.backfill_adj_factor(codes=codes, start=start, end=end)
+    print(f"adj_factor 回填完成: 成功={result.get('ok', 0)} 跳过={result.get('skip', 0)} "
+          f"失败={result.get('fail', 0)} 合计={result.get('total', 0)} "
+          f"单只回退={result.get('fallback', 0)}")
+    if result.get("failed"):
+        print(f"  失败代码: {' '.join(str(c) for c in result['failed'][:30])}")
+    _check_bulk_result("adj_factor 回填", result)
 
 
 def cmd_repair_kline(days: int = 5, types: list | None = None,
@@ -1917,11 +1959,25 @@ def cmd_inspect(subtype: str, target: str = "",
         print("可用子类型: kline / mf / ind / macro")
 
 
-def _get_adj_factor(code: str, local_last_date: str, hfq_price: float):
+def _get_adj_factor(code: str, local_last_date: str, hfq_price: float,
+                    asset_type: str = "stock"):
     """
-    hfq现价换算回不复权口径，返回 (real_price, adj_factor)。
-    用本地数据最新日期区间拉不复权价，避免非交易日/盘中失败。
+    hfq现价换算回原始价口径，返回 (real_price, adj_factor)，adj_factor = hfq / real。
+    优先用本地已存的 adj_factor/adj_cash 离线换算（data/price_adjust.py）；
+    本地缺因子时按普通股票口径尝试 Tushare 兜底（仅兼容旧库）。
     """
+    try:
+        from data.price_adjust import raw_scale
+        _d = str(local_last_date)
+        if len(_d) == 8 and _d.isdigit():
+            _d = f"{_d[:4]}-{_d[4:6]}-{_d[6:]}"
+        scale = raw_scale(code, date=_d, asset_type=asset_type, market="cn")
+        if 0 < scale <= 1.0:
+            real_price = float(hfq_price) * scale
+            if real_price > 0:
+                return real_price, float(hfq_price) / real_price
+    except Exception:
+        pass
     try:
         from config.settings import DATA_SOURCE as _DS
         import tushare as _ts
@@ -2029,7 +2085,8 @@ def cmd_portfolio(date: str | None = None,
         name = ipo_dates.get(f"cn:{code}", {}).get("name", code)
         hfq_price = float(df.iloc[-1]["close"])
         local_last_date = df.index.max().strftime("%Y%m%d")
-        real_price, adj_factor = _get_adj_factor(code, local_last_date, hfq_price)
+        real_price, adj_factor = _get_adj_factor(
+            code, local_last_date, hfq_price, asset_type=(detected_asset or "stock"))
         current_price = real_price
         pnl_pct = (current_price - cost) / cost * 100
 
@@ -2729,7 +2786,10 @@ if __name__ == "__main__":
   python main.py update-hk-events             # 更新港股分红事件（events E2）
   python main.py update-hk-index              # 更新港股主要指数（HSI/HSCEI/HSTECH）
   python main.py update-cn-pcf                # 补充 A 股 pcf_ttm（百度市现率）
-  python main.py repair-etf-adj               # 回填 ETF 后复权（修复份额折算断层）
+  python main.py repair-etf-adj               # 回填/刷新 ETF 后复权（份额折算断层修复）
+  python main.py repair-etf-adj --from-qfq    # 一次性迁移：存量前复权 ETF → 后复权
+  python main.py repair-hk-adj                # 港股重抓为新浪后复权 hfq（保留估值列）
+  python main.py backfill-adj-factor          # A 股个股回填 adj_factor 列（只补列不改行情）
   python main.py repair-kline --days 5        # 强制刷新最近5日K线（覆盖修复残缺/异常）
   python main.py repair-chain                 # 修复复权断链：断链股票按 Tushare hfq 全量重抓
   python main.py repair-chain --dry-run       # 只列出断链股票，不重抓
@@ -3130,6 +3190,23 @@ if __name__ == "__main__":
                                help="回填/刷新 ETF 后复权（Tushare fund_adj，修复份额折算断层）")
     p_rep_etf.add_argument("--codes", nargs="*", default=None,
                            help="指定 ETF 代码（默认全市场）")
+    p_rep_etf.add_argument("--from-qfq", action="store_true",
+                           help="一次性迁移：把存量前复权 ETF 文件整体改为后复权（不可重复执行）")
+
+    # repair-hk-adj（港股后复权重抓）
+    p_rep_hk = sub.add_parser("repair-hk-adj",
+                              help="港股重抓为新浪后复权 hfq（保留估值列，修复不复权跳空）")
+    p_rep_hk.add_argument("--codes", nargs="*", default=None,
+                          help="指定港股代码（默认全部本地港股）")
+
+    # backfill-adj-factor（A 股个股回填 adj_factor 列）
+    p_back_adj = sub.add_parser("backfill-adj-factor",
+                                help="为存量 A 股个股回填 adj_factor 列（Tushare，只补列不改行情）")
+    p_back_adj.add_argument("--codes", nargs="*", default=None,
+                            help="指定股票代码（默认全市场）")
+    p_back_adj.add_argument("--start", default="2024-01-02",
+                            help="回填起始日期（默认 2024-01-02）")
+    p_back_adj.add_argument("--end", default=None, help="结束日期（默认今日）")
 
     # repair-kline（强制刷新最近K线，覆盖修复残缺/异常 bar）
     p_rep_k = sub.add_parser("repair-kline",
@@ -3425,7 +3502,11 @@ if __name__ == "__main__":
     elif args.command == "update-cn-pcf":
         cmd_update_cn_pcf(codes=args.codes)
     elif args.command == "repair-etf-adj":
-        cmd_repair_etf_adj(codes=args.codes)
+        cmd_repair_etf_adj(codes=args.codes, from_qfq=args.from_qfq)
+    elif args.command == "repair-hk-adj":
+        cmd_repair_hk_adj(codes=args.codes)
+    elif args.command == "backfill-adj-factor":
+        cmd_backfill_adj_factor(codes=args.codes, start=args.start, end=args.end)
     elif args.command == "repair-kline":
         cmd_repair_kline(days=args.days, types=args.types, codes=args.codes)
     elif args.command == "repair-chain":

@@ -3,9 +3,9 @@ K 线数据下载器 — Tushare 版
 接口与 KlineDownloader 对齐（init_db / update_db），供主链路调用。
 
 数据源：
-  stock : pro_bar(adj='hfq') + daily_basic（pe/pb/turn）
-  index : index_daily
-  etf   : pro_bar(asset='FD', adj=None)
+  stock : pro_bar(adj='hfq') + daily_basic（pe/pb/turn） + adj_factor 列（执行层反算原始价）
+  index : index_daily（不复权）
+  etf   : pro_bar(asset='FD', adj=None) + fund_adj 后复权（price × factor）
 
 Schema 兼容 baostock 口径（store.py 零改动）：
   volume 单位：股（tushare vol 单位手，×100）
@@ -78,28 +78,25 @@ _INDEX_VALUATION_CODES = {
 }
 
 
-def _apply_fund_adj(df: pd.DataFrame, factors: pd.Series,
-                    latest: float) -> pd.DataFrame:
-    """按 fund_adj 因子做后复权：price * factor / latest_factor。
+def _apply_fund_adj(df: pd.DataFrame, factors: pd.Series) -> pd.DataFrame:
+    """按 fund_adj 因子做后复权：price * factor（与 A 股个股 hfq 同口径，docs/data.md 2.1）。
 
-    factors 为按日期索引的原始复权因子；latest 为最新因子。
-    传入的 df 必须是未复权原始价格（有 date 列或 DatetimeIndex）。
+    factors 为按日期索引的原始复权因子；传入的 df 必须是未复权原始价格
+    （有 date 列或 DatetimeIndex）。后复权历史价不随最新因子变化，
+    因此不再除以最新因子（旧版那是前复权口径）。
     """
     if df is None or df.empty or factors is None or factors.empty:
-        return df
-    latest = float(latest)
-    if not latest or latest != latest:
         return df
     out = df.copy()
     if "date" in out.columns:
         dates = pd.to_datetime(out["date"])
         f = factors.reindex(dates).ffill().fillna(factors.iloc[0])
         out["adj_factor"] = f.to_numpy()
-        ratio = (f / latest).to_numpy()
+        ratio = f.to_numpy()
     else:
         f = factors.reindex(out.index).ffill().fillna(factors.iloc[0])
         out["adj_factor"] = f
-        ratio = f / latest
+        ratio = f
     for col in _PRICE_COLS:
         if col in out.columns:
             out[col] = pd.to_numeric(out[col], errors="coerce") * ratio
@@ -107,7 +104,7 @@ def _apply_fund_adj(df: pd.DataFrame, factors: pd.Series,
 
 
 def _rescale_price_cols(df: pd.DataFrame, ratio: float) -> pd.DataFrame:
-    """把已复权价格从旧 latest_factor 缩放到新 latest_factor。"""
+    """把价格列整体乘以 ratio（用于存量前复权 → 后复权迁移，乘以最新因子）。"""
     out = df.copy()
     for col in _PRICE_COLS:
         if col in out.columns:
@@ -147,9 +144,159 @@ class TushareKlineDownloader:
     def __init__(self, pro, workers: int = 1):
         self._pro = pro
         self.workers = workers
+        # adj_factor(trade_date=...) 按交易日缓存：{YYYYMMDD: Series(ts_code -> adj_factor)}
+        self._adj_cache: dict = {}
         # 导入 tushare（pro_bar 需要 ts 模块级别调用）
         import tushare as ts
         self._ts = ts
+
+    # ------------------------------------------------------------------
+    # 复权因子（执行层原始价反算用；docs/data.md 2.1）
+    # ------------------------------------------------------------------
+
+    def _adj_series(self, day: str) -> pd.Series:
+        """取某交易日全市场 adj_factor（Series: ts_code -> factor），带缓存。"""
+        cache = getattr(self, "_adj_cache", None)
+        if cache is None:
+            cache = self._adj_cache = {}
+        if day in cache:
+            return cache[day]
+        series = pd.Series(dtype=float)
+        if getattr(self, "_pro", None) is not None:
+            try:
+                df = self._pro.adj_factor(trade_date=day)
+                if df is not None and not df.empty and "ts_code" in df.columns:
+                    df = df.drop_duplicates(subset=["ts_code"], keep="last")
+                    series = pd.Series(
+                        pd.to_numeric(df["adj_factor"], errors="coerce").to_numpy(),
+                        index=df["ts_code"].astype(str),
+                    )
+            except Exception as e:
+                logger.debug(f"adj_factor(trade_date={day}) 失败: {e}")
+        cache[day] = series
+        return series
+
+    def _prefetch_adj(self, start: str | None, end: str | None) -> None:
+        """批量预取 [start, end] 内交易日的复权因子，避免单只下载超时。"""
+        if getattr(self, "_pro", None) is None or not start or not end:
+            return
+        if start > end:
+            return
+        dates = []
+        try:
+            cal_path = store.BASE_DIR.parent / "meta" / "calendar.parquet"
+            if cal_path.exists():
+                cal = pd.read_parquet(cal_path)
+                if "is_trading" in cal.columns:
+                    cal = cal[cal["is_trading"].astype(str) == "1"]
+                idx = pd.to_datetime(cal.index)
+                idx = idx[(idx >= pd.Timestamp(start)) & (idx <= pd.Timestamp(end))]
+                dates = [d.strftime("%Y%m%d") for d in idx]
+        except Exception as e:
+            logger.debug(f"读取本地交易日历失败: {e}")
+        if not dates:
+            try:
+                want = {d.strftime("%Y%m%d") for d in
+                        pd.date_range(start, end, freq="D")}
+                df = self._pro.trade_cal(
+                    exchange="SSE", start_date=_to_ts_date(start),
+                    end_date=_to_ts_date(end), is_open="1", fields="cal_date")
+                if df is not None and not df.empty:
+                    dates = [d for d in df["cal_date"].astype(str) if d in want]
+            except Exception as e:
+                logger.debug(f"trade_cal 获取交易日失败: {e}")
+        if not dates:
+            dates = [d.strftime("%Y%m%d")
+                     for d in pd.date_range(start, end, freq="B")]
+        cache = getattr(self, "_adj_cache", None)
+        if cache is None:
+            cache = self._adj_cache = {}
+        todo = [d for d in dates if d not in cache]
+        if len(todo) > 5:
+            _log(f"预取复权因子: {len(todo)} 个交易日...")
+        for i, day in enumerate(todo):
+            self._adj_series(day)
+            if (i + 1) % 100 == 0 or i + 1 == len(todo):
+                if len(todo) > 5:
+                    _log(f"  复权因子进度 {i+1}/{len(todo)}")
+
+    def _attach_adj_factor(self, df: pd.DataFrame, tscode: str) -> pd.DataFrame:
+        """按行日期把 adj_factor 挂到 A 股个股 df 上（执行层反算原始价）。"""
+        if df is None or df.empty or "date" not in df.columns:
+            return df
+        out = df.copy()
+        dates = pd.to_datetime(out["date"])
+        uniq = dates.dt.strftime("%Y%m%d").unique().tolist()
+        by_day = {}
+        for day in uniq:
+            s = self._adj_series(day)
+            try:
+                by_day[day] = float(s.get(tscode)) if tscode in s.index else np.nan
+            except Exception:
+                by_day[day] = np.nan
+        out["adj_factor"] = dates.dt.strftime("%Y%m%d").map(by_day).astype(float)
+        if out["adj_factor"].isna().any():
+            logger.debug(f"adj_factor 缺失 {tscode}: "
+                         f"{int(out['adj_factor'].isna().sum())}/{len(out)} 行")
+        return out
+
+    def backfill_adj_factor(self, codes: list[str] | None = None,
+                            start: str = DEFAULT_START,
+                            end: str | None = None) -> dict:
+        """为存量 A 股个股文件回填/刷新 adj_factor 列（只补该列，不改行情）。
+
+        按交易日批量拉全市场因子（每个交易日 1 次请求），缺的日期再按代码回退单只拉取。
+        """
+        codes = list(codes) if codes else store.list_codes(asset_type="stock", market="cn")
+        end = end or _today()
+        self._prefetch_adj(start, end)
+        res = {"ok": 0, "skip": 0, "fail": 0, "total": len(codes), "fallback": 0}
+        for i, code in enumerate(codes):
+            try:
+                df = store.load(code, asset_type="stock", market="cn")
+                if df is None or df.empty:
+                    res["skip"] += 1
+                    continue
+                if "adj_factor" in df.columns and df["adj_factor"].notna().all():
+                    # 已有完整因子列，仅在本次显式要求时刷新？这里跳过以保证幂等
+                    res["skip"] += 1
+                    continue
+                tscode = _ts_code(code)
+                series_frames = []
+                dates = pd.to_datetime(df.index)
+                uniq = pd.Series(dates.strftime("%Y%m%d")).unique().tolist()
+                vals = {}
+                for day in uniq:
+                    s = self._adj_series(day)
+                    vals[day] = float(s.get(tscode)) if tscode in s.index else np.nan
+                col = pd.Series(pd.Series(dates.strftime("%Y%m%d")).map(vals).to_numpy(),
+                                index=df.index, dtype=float)
+                if col.isna().any() and getattr(self, "_pro", None) is not None:
+                    # 单只回退（Tushare adj_factor 按 ts_code 全历史）
+                    res["fallback"] += 1
+                    try:
+                        single = self._pro.adj_factor(ts_code=tscode)
+                        if single is not None and not single.empty:
+                            single["trade_date"] = pd.to_datetime(
+                                single["trade_date"].astype(str), format="%Y%m%d")
+                            smap = (single.drop_duplicates(subset=["trade_date"], keep="last")
+                                    .set_index("trade_date")["adj_factor"].astype(float))
+                            fill = smap.reindex(pd.to_datetime(df.index))
+                            col = col.where(col.notna(), fill)
+                    except Exception as e:
+                        logger.debug(f"adj_factor 单只回退 {code} 失败: {e}")
+                df = df.copy()
+                df["adj_factor"] = col
+                store.replace(code, df, asset_type="stock", market="cn")
+                res["ok"] += 1
+            except Exception as e:
+                logger.warning(f"backfill_adj_factor {code} 失败: {e}")
+                res["fail"] += 1
+            if (i + 1) % 500 == 0 or i + 1 == len(codes):
+                _log(f"  adj_factor 回填进度 {i+1}/{len(codes)}: "
+                     f"成功={res['ok']} 跳过={res['skip']} 失败={res['fail']} "
+                     f"单只回退={res['fallback']}")
+        return res
 
     # ------------------------------------------------------------------
     # 收盘落定保护
@@ -342,6 +489,7 @@ class TushareKlineDownloader:
         requested_end = end or _today()
         end = self._settled_end(requested_end)
         sd, ed = _to_ts_date(start), _to_ts_date(end)
+        self._prefetch_adj(start, end)
         res = {"ok": 0, "fail": 0, "failed": [], "total": len(codes)}
         for i, code in enumerate(codes):
             try:
@@ -443,6 +591,12 @@ class TushareKlineDownloader:
         ok = skip = fail = 0
         t0 = time.time()
         is_tty = sys.stdout.isatty()
+
+        starts = ([start_map.get(c) for c, _ in stocks if start_map]
+                  if start_map else ([start] if start else []))
+        starts = [s for s in starts if s]
+        if asset_type == "stock" and starts:
+            self._prefetch_adj(min(starts), end)
 
         _print_bar(0, total, ok, skip, fail, 0, prefix=f"[{asset_type}]", tty=is_tty)
 
@@ -582,6 +736,9 @@ class TushareKlineDownloader:
 
         # is_st：暂全量置 "0"（精确值可后续用 namechange 覆写）
         df["is_st"] = "0"
+
+        # adj_factor：执行层反算原始价用（docs/data.md 2.1）
+        df = self._attach_adj_factor(df, tscode)
 
         return df
 
@@ -733,30 +890,24 @@ class TushareKlineDownloader:
         if "preclose" not in df.columns:
             df["preclose"] = df["close"].shift(1)
 
-        # 后复权：份额折算/分红会造成不复权价格断层，统一按最新因子缩放
+        # 后复权：份额折算/分红会造成不复权价格断层，统一按原始因子相乘（不除最新因子）
         code = tscode.split(".")[0]
         factors = self._fetch_fund_adj(tscode)
         if factors is None or factors.empty:
             logger.warning(f"fund_adj {tscode} 无数据，ETF 保持不复权")
             return df
 
-        latest = float(factors.iloc[-1])
         existing = store.load(code, asset_type="etf", market="cn")
         if existing is not None and not existing.empty:
             has_adj = ("adj_factor" in existing.columns
                        and existing["adj_factor"].notna().any())
             if not has_adj:
-                # 兼容历史存量：旧文件为不复权，先整体补复权
-                existing = _apply_fund_adj(existing, factors, latest)
+                # 兼容历史存量：旧文件为不复权，整体补后复权
+                existing = _apply_fund_adj(existing, factors)
                 store.replace(code, existing, asset_type="etf", market="cn")
-            else:
-                old_latest = float(existing["adj_factor"].dropna().iloc[-1])
-                if old_latest and abs(latest / old_latest - 1.0) > 1e-9:
-                    # 期间发生新折算：把已复权价格从旧基准缩放到新基准
-                    existing = _rescale_price_cols(existing, old_latest / latest)
-                    store.replace(code, existing, asset_type="etf", market="cn")
+            # 已有 adj_factor 视为已是后复权：历史价不随新因子缩放
 
-        return _apply_fund_adj(df, factors, latest)
+        return _apply_fund_adj(df, factors)
 
     # ------------------------------------------------------------------
     # 存量维护：ETF 复权 / 指数估值
@@ -766,8 +917,8 @@ class TushareKlineDownloader:
                           sleep: float = 0.35) -> dict:
         """回填/刷新本地 ETF 后复权（不重新下载行情）。
 
-        旧文件无 adj_factor 列：视为不复权，按完整 fund_adj 因子缩放。
-        已复权文件：若最新因子变化，则把历史价格缩放到新基准。
+        旧文件无 adj_factor 列：视为不复权，按完整 fund_adj 因子补后复权（price × factor）。
+        已有 adj_factor 的文件视为已后复权：历史价不随新因子缩放（后复权规则，docs/data.md 2.1）。
         """
         codes = codes or store.list_codes("etf", market="cn")
         result = {"ok": 0, "skip": 0, "fail": 0, "total": len(codes)}
@@ -781,15 +932,10 @@ class TushareKlineDownloader:
                 if factors is None or factors.empty:
                     result["skip"] += 1
                     continue
-                latest = float(factors.iloc[-1])
-                if ("adj_factor" in df.columns
+                if not ("adj_factor" in df.columns
                         and df["adj_factor"].notna().any()):
-                    old_latest = float(df["adj_factor"].dropna().iloc[-1])
-                    if old_latest and abs(latest / old_latest - 1.0) > 1e-9:
-                        df = _rescale_price_cols(df, old_latest / latest)
-                else:
-                    df = _apply_fund_adj(df, factors, latest)
-                store.replace(code, df, asset_type="etf", market="cn")
+                    df = _apply_fund_adj(df, factors)
+                    store.replace(code, df, asset_type="etf", market="cn")
                 result["ok"] += 1
             except Exception as e:
                 logger.warning(f"ETF 复权修复 {code} 失败: {e}")
@@ -800,6 +946,38 @@ class TushareKlineDownloader:
                      f"失败={result['fail']}")
             if sleep:
                 time.sleep(sleep)
+        return result
+
+    def migrate_etf_to_hfq(self, codes: list[str] | None = None) -> dict:
+        """一次性迁移：存量前复权 ETF（price × factor / latest）→ 后复权（price × factor）。
+
+        旧文件价格 = raw × f / latest，乘以文件自身最后一行因子（latest）即得 raw × f。
+        已有后复权文件（最新价 = 原始价 × 最新因子）不可重复执行；调用方只应运行一次。
+        """
+        codes = codes or store.list_codes("etf", market="cn")
+        result = {"ok": 0, "skip": 0, "fail": 0, "total": len(codes)}
+        for i, code in enumerate(codes):
+            try:
+                df = store.load(code, asset_type="etf", market="cn")
+                if df is None or df.empty:
+                    result["skip"] += 1
+                    continue
+                if "adj_factor" not in df.columns or not df["adj_factor"].notna().any():
+                    result["skip"] += 1
+                    continue
+                latest = float(df["adj_factor"].dropna().iloc[-1])
+                if not latest or latest <= 0:
+                    result["skip"] += 1
+                    continue
+                df = _rescale_price_cols(df, latest)
+                store.replace(code, df, asset_type="etf", market="cn")
+                result["ok"] += 1
+            except Exception as e:
+                logger.warning(f"ETF 前复权迁移 {code} 失败: {e}")
+                result["fail"] += 1
+            if (i + 1) % 500 == 0 or i + 1 == len(codes):
+                _log(f"  ETF 前复权→后复权迁移进度 {i+1}/{len(codes)}: "
+                     f"成功={result['ok']} 跳过={result['skip']} 失败={result['fail']}")
         return result
 
     def update_index_valuation(self, codes: list[str] | None = None,

@@ -34,6 +34,8 @@
 #   - moneyflow 域（个股资金流/两融）按交易日批量，约 1 分钟；其余按日/按代码
 #   - 港股估值（PE/PB/PCF）逐只抓取，港股通约 30 分钟
 #   - 港股资金流/分红事件逐只抓取，各约 15-25 分钟（资金流按最小间隔限速，避免东财限流封禁）
+#   - 收尾校验之后运行价格链预检（tools/price_chain_precheck.py）：复权断链/涨跌幅异常/
+#     缺复权因子只告警、不自动删改数据，也不计入失败步骤（退出码恒为 0）
 # =============================================================
 
 set -uo pipefail
@@ -445,6 +447,13 @@ then
 else
   echo "[$(date '+%H:%M:%S')] [警告] 收尾校验失败，核心域未更新到最近交易日"
   FAILED+=("收尾校验")
+fi
+
+# 价格链预检（只告警、只读、不自动删除；退出码恒为 0，不计入 FAILED）
+if [ -f "${PROJ_DIR}/tools/price_chain_precheck.py" ]; then
+  echo "[$(date '+%H:%M:%S')] 价格链预检（只告警）..."
+  "${PYTHON}" -m tools.price_chain_precheck || true
+  echo "[$(date '+%H:%M:%S')] 价格链预检 完成"
 fi
 
 echo ""

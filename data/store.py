@@ -52,7 +52,7 @@ COLUMNS: Dict[str, Dict[str, List[str]]] = {
             "open", "high", "low", "close", "preclose",
             "volume", "amount", "turn", "trade_status",
             "pct_chg", "pe_ttm", "pb_mrq", "ps_ttm", "pcf_ttm", "is_st",
-            "dv_ratio", "dv_ttm", "total_mv", "circ_mv",
+            "dv_ratio", "dv_ttm", "total_mv", "circ_mv", "adj_factor",
         ],
         "index": [
             "open", "high", "low", "close", "preclose",
@@ -67,6 +67,7 @@ COLUMNS: Dict[str, Dict[str, List[str]]] = {
         "stock": [
             "open", "high", "low", "close", "preclose",
             "volume", "amount", "pct_chg", "pe_ttm", "pb_mrq", "pcf_ttm",
+            "adj_factor", "adj_cash",
         ],
         "index": [
             "open", "high", "low", "close", "preclose",

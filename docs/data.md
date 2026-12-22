@@ -26,10 +26,10 @@
 data/market/cn/                       ← 主数据（Tushare hfq 口径，2026-06-17 全量重建）
   stock/        5531只   318万行   289MB   字段：OHLCV+换手率+PE/PB/PS+isST
   index/         760只    38万行    32MB   字段：OHLCV+pct_chg
-  etf/          2032只    93万行    57MB   字段：OHLCV+pct_chg（不复权）
+  etf/          2032只    93万行    57MB   字段：OHLCV+pct_chg+adj_factor（后复权 hfq）
   ipo_dates.json         8957只上市日期+行业+名称索引
 
-data/market/hk/                        ← 港股（2026-08 新增，AKShare Sina 源，不复权）
+data/market/hk/                        ← 港股（2026-08 新增，AKShare Sina 源，后复权 hfq）
   stock/        N只                 字段：OHLCV+preclose+pct_chg（volume=股/amount=元HKD）
   ipo_dates.json（hk:* 键）         含 hk_connect 标志（是否港股通标的）
 
@@ -173,11 +173,49 @@ A股字段：`open, high, low, close, preclose, volume, amount, turn, trade_stat
   主板 10%、创业板/科创板 20%、北交所 30%、主板 ST 5%，另加 0.5pp 容差。
   新股上市首日、复牌首日等无涨跌幅限制的交易日仍会被标记，需要人工溯源（不自动删除）。
 
-指数/ETF字段：`open, high, low, close, preclose, volume, amount, pct_chg`
+**复权口径统一（2026-12-22，硬规则）**
 
-港股字段（`market="hk"`）：`open, high, low, close, preclose, volume, amount, pct_chg, pe_ttm, pb_mrq, pcf_ttm`
+底层研究库（行情、因子、回测、因子评估）**统一用后复权（hfq）**：后复权历史价不随新的分红/折算变动，
+已跑的回测与因子值可复现；前复权基准每天变，不作为存储口径。
+
+| 市场/资产 | 存储口径 | 公式 | 复权字段 | 原始价反算（执行层） |
+|---|---|---|---|---|
+| A 股个股 | 后复权 hfq | `hfq = raw × adj_factor`（Tushare `pro_bar(adj='hfq')`） | `adj_factor` | `raw = close / adj_factor` |
+| A 股 ETF | 后复权 hfq | `hfq = raw × adj_factor`（Tushare `fund_adj`） | `adj_factor` | `raw = close / adj_factor` |
+| 港股个股 | 后复权 hfq | `hfq = raw × adj_factor + adj_cash`（新浪港股，加法模型） | `adj_factor`、`adj_cash` | `raw = (close − adj_cash) / adj_factor` |
+| 指数 | 不复权 | — | 无 | 原值 |
+
+- `volume`、`amount`、`turn`、换手率、估值列不随复权调整；`pct_chg` 与后复权 `close` 同口径
+  （`(close[t]/close[t-1]-1)×100`，除权除息日反映总回报），`preclose = close[t-1]`。
+- A 股个股 `adj_factor`（Tushare，按交易日批量回填：`python main.py backfill-adj-factor`；每日更新自动补当日）。
+- ETF 存量历史曾按「`price × factor / latest`」存成前复权（最新价保持原始价），2026-12-22 一次性迁移为
+  `price × factor`（`python main.py repair-etf-adj --from-qfq`），迁移后最新价 = 原始价 × 最新因子。
+  增量更新直接取 `price × factor`，不再随最新因子缩放历史。
+- 港股复权取 AKShare 新浪 `stock_hk_hist_sina(adjust='hfq-factor')`，按「不晚于交易日的最近一条记录」
+  对齐（除权日非交易日也要前向填充）。Tushare `hk_daily_adj` 当前账号无权限，因此**新浪抓取失败时
+  不再回落不复权的 Tushare `hk_daily`**（会把原始价写进复权序列造成断链），按失败处理、下次重试。
+  已知数据源瑕疵：新浪港股 `raw` 与 `hfq` 在 2014-05~2015-05 有 237 行约 0.2% 不一致（腾讯等历史价
+  取整口径问题），2020 年以来逐行一致。港股 `preclose`/`pct_chg` 由**全历史**后复权 `close` 计算后再切片，
+  避免增量每次只取单日导致首行 `preclose`/`pct_chg` 为空。
+- **执行层单独换算**：扫描/信号输出、推送、指令单、持仓/出场价位展示一律用原始价（现价）；
+  研究、策略计算、回测、因子仍用后复权。统一入口 `data/price_adjust.py`：
+  `raw_scale(code, date, asset_type, market)`、`convert_signals_to_raw(signals, date)`。
+  转换范围：`Signal.price`、`extra.exit_levels`（stop_loss/take_profit/atr/support/resistance/scale_levels）、
+  `extra.key_levels`、`extra.analysis` 的 `price_low_20d`/`price_high_20d`；比例一致（同一缩放因子）。
+  数据缺复权因子时返回 1.0（视为原值）并告警，不抛错。`TradeAssistant` 接收到的信号价即原始价。
+
+**每日预检（只告警、不自动删，2026-12-22 接入）**
+
+`python -m tools.price_chain_precheck` 在每日更新收尾校验后运行：检查 A 股个股/ETF/港股的复权断链
+（`find_broken_chain`）以及 A 股个股涨跌幅超板块上限（`check_price_anomaly`），只输出告警与修复命令，
+**不修改任何数据、不改变退出码**。新股首日、复牌首日、北交所/N 股等无涨跌幅限制或特殊情形会被标记，
+需人工溯源，禁止自动删除。
+
+指数/ETF字段：`open, high, low, close, preclose, volume, amount, pct_chg`；ETF 另有 `adj_factor`
+
+港股字段（`market="hk"`）：`open, high, low, close, preclose, volume, amount, pct_chg, pe_ttm, pb_mrq, pcf_ttm, adj_factor, adj_cash`
 - `volume` 单位股、`amount` 单位 HKD 元，直接存储（Tushare hk_daily / AKShare 均为该口径，勿照搬 A 股 ×100/×1000 换算）
-- 不复权（原始价）；港股通资格存于 ipo_dates 的 `hk_connect` 标志（`store.get_ipo_date` 同级可读）
+- 后复权（新浪加法模型 `close = raw × adj_factor + adj_cash`，见上表）；港股通资格存于 ipo_dates 的 `hk_connect` 标志（`store.get_ipo_date` 同级可读）
 - `pe_ttm` / `pb_mrq` / `pcf_ttm`：由 `update-hk-valuation` 从百度股市通抓取后合并进 K 线文件（行情列不被覆盖）；日频、近三年历史（市销率 PS 百度不提供，待批次 2）
 
 注意：`trading_days_since_ipo` 当前用自然日计算，命名有误导性，待修复。
@@ -747,8 +785,9 @@ dl.refresh_recent(days=5, types=["stock"], codes=None) -> dict  # force 覆盖�
 
 数据源映射：
 - stock：`pro_bar(adj='hfq')` + `daily_basic`（pe/pb/ps/turn + 2026-12-20 起的 dv_ratio/dv_ttm/total_mv/circ_mv）
-- index：`index_daily`，preclose 由 `close.shift(1)` 补
-- ETF：`pro_bar(asset='FD', adj=None)`，不复权
+  + `adj_factor`（按交易日批量取全市场，写回 `adj_factor` 列，供执行层反算原始价）
+- index：`index_daily`，preclose 由 `close.shift(1)` 补（指数不复权）
+- ETF：`pro_bar(asset='FD', adj=None)` + `fund_adj` **后复权**：`price × factor`（与 A 股个股 hfq 同口径）
 
 单位换算（Tushare → 本地 schema）：
 - `vol`（手）× 100 → `volume`（股）
@@ -765,7 +804,7 @@ BaoStock → store 列名映射（旧）：`tradestatus→trade_status, pctChg�
 
 ### 3.2 港股下载器（data/downloader_hk.py，2026-08 新增）
 
-> **主源 AKShare、非 Tushare 的原因**：Tushare `hk_daily` 在当前账号限频 **1次/小时**，远不能满足批量下载；AKShare `stock_hk_daily`（Sina）返回全历史、无明显限频，故设为主源。Tushare `hk_daily` 仅作单只兜底。
+> **主源 AKShare、非 Tushare 的原因**：Tushare `hk_daily` 在当前账号限频 **1次/小时**，远不能满足批量下载；AKShare `stock_hk_daily`（Sina，1.20.46 起更名 `stock_hk_hist_sina`）返回全历史、无明显限频，故设为主源。Tushare `hk_daily` 无 `hk_daily_adj` 权限（2026-12-22 实测报无权限），无法提供后复权，**不再作为兜底**（避免把不复权价写进后复权序列）。
 
 ```python
 from data.downloader_hk import HKDownloader
@@ -777,8 +816,13 @@ dl.update_db(end=None)                                  # 增量更新
 
 - **港股通（南向）标的优先**：默认 `connect_only=True`。成分列表来源 AKShare `stock_hk_ggt_components_em`（东财，失败重试 3 次）→ Tushare `hk_hold`（南向持股近似列表）→ 全市场降级；缓存 `data/meta/hk_connect.json` 当日有效，45 天内缓存可兜底。
 - 证券列表 `hk_basic`（Tushare）；上市日期索引写入 `ipo_dates.json` 的 `hk:*` 键，并额外记录 `hk_connect` 标志。
-- 时效保护：`init_db`/`update_db` 在 16:15（收盘+数据落定）前运行时，目标日自动回退到昨日；抓取窗口内无新数据视为**跳过**（不计失败，也不回落限频的 Tushare `hk_daily`）。
-- 容错：与 A 股下载器一致，单只 wall-clock 硬超时 `_PER_STOCK_TIMEOUT=45s`。
+- 时效保护：`init_db`/`update_db` 在 16:15（收盘+数据落定）前运行时，目标日自动回退到昨日；抓取窗口内无新数据视为**跳过**（不计失败）。
+- 复权：每只股票请求 `adjust=""` 原始价 + `adjust="hfq-factor"` 因子表，按上表加法模型计算后复权
+  （存 `adj_factor`/`adj_cash`）；`preclose`/`pct_chg` 在**全历史**后复权序列上计算后再按窗口切片。
+  接口名经 `data/ak_compat.py` 兼容层解析（旧名 `stock_hk_daily` → `stock_hk_hist_sina`，签名与返回列兼容）。
+- 存量迁移：`python main.py repair-hk-adj`（全量或 `--codes`）重抓全历史后复权并整表替换，保留原文件
+  里的 `pe_ttm`/`pb_mrq`/`pcf_ttm` 估值列。
+- 容错：与 A 股下载器一致，单只 wall-clock 硬超时 `_PER_STOCK_TIMEOUT=45s`；新浪抓取失败按失败计数、下次重试。
 
 CLI（`main.py`）：
 ```

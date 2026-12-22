@@ -65,8 +65,8 @@ class TestFundAdj:
             "close": [10.0, 10.0, 5.0],
             "preclose": [10.0, 10.0, 10.0],
         })
-        out = _apply_fund_adj(df, _factors(), latest=2.0)
-        assert out["close"].tolist() == pytest.approx([5.0, 5.0, 5.0])
+        out = _apply_fund_adj(df, _factors())
+        assert out["close"].tolist() == pytest.approx([10.0, 10.0, 10.0])
         assert out["adj_factor"].tolist() == pytest.approx([1.0, 1.0, 2.0])
 
     def test_missing_factor_filled(self):
@@ -75,13 +75,13 @@ class TestFundAdj:
             "close": [10.0, 5.0],
             "preclose": [10.0, 10.0],
         })
-        out = _apply_fund_adj(df, _factors(), latest=2.0)
-        assert out["close"].tolist() == pytest.approx([5.0, 5.0])
+        out = _apply_fund_adj(df, _factors())
+        assert out["close"].tolist() == pytest.approx([10.0, 10.0])
 
-    def test_rescale_to_new_latest(self):
+    def test_qfq_to_hfq_migration_scales_by_latest(self):
         df = pd.DataFrame({"open": [5.0], "close": [5.0], "preclose": [5.0]})
-        out = _rescale_price_cols(df, 1.0 / 2.0)
-        assert out["close"].iloc[0] == pytest.approx(2.5)
+        out = _rescale_price_cols(df, 2.0)
+        assert out["close"].iloc[0] == pytest.approx(10.0)
 
 
 class FakePro:
@@ -115,15 +115,15 @@ class TestRepairEtf:
 
         assert res["ok"] == 1
         out = store.load("159516", asset_type="etf", market="cn")
-        assert out["close"].tolist() == pytest.approx([5.0, 5.0, 5.0])
+        assert out["close"].tolist() == pytest.approx([10.0, 10.0, 10.0])
         assert out["adj_factor"].tolist() == pytest.approx([1.0, 1.0, 2.0])
 
     def test_already_adjusted_same_latest_is_noop(self, temp_market_dir):
         idx = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"])
         adjusted = pd.DataFrame({
-            "open": [5.0, 5.0, 5.0], "high": [5.0, 5.0, 5.0],
-            "low": [5.0, 5.0, 5.0], "close": [5.0, 5.0, 5.0],
-            "preclose": [5.0, 5.0, 5.0], "volume": [1, 1, 1],
+            "open": [10.0, 10.0, 10.0], "high": [10.0, 10.0, 10.0],
+            "low": [10.0, 10.0, 10.0], "close": [10.0, 10.0, 10.0],
+            "preclose": [10.0, 10.0, 10.0], "volume": [1, 1, 1],
             "amount": [1, 1, 1], "pct_chg": [0.0, 0.0, 0.0],
             "adj_factor": [1.0, 1.0, 2.0],
         }, index=idx)
@@ -135,7 +135,48 @@ class TestRepairEtf:
 
         assert res["ok"] == 1
         out = store.load("159516", asset_type="etf", market="cn")
-        assert out["close"].tolist() == pytest.approx([5.0, 5.0, 5.0])
+        assert out["close"].tolist() == pytest.approx([10.0, 10.0, 10.0])
+
+    def test_already_hfq_not_rescaled_when_latest_factor_changes(self, temp_market_dir):
+        """后复权历史价不随新因子平移：最新因子从 2 变 4 时旧行保持 10。"""
+        idx = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"])
+        adjusted = pd.DataFrame({
+            "open": [10.0, 10.0, 10.0], "high": [10.0, 10.0, 10.0],
+            "low": [10.0, 10.0, 10.0], "close": [10.0, 10.0, 10.0],
+            "preclose": [10.0, 10.0, 10.0], "volume": [1, 1, 1],
+            "amount": [1, 1, 1], "pct_chg": [0.0, 0.0, 0.0],
+            "adj_factor": [1.0, 1.0, 2.0],
+        }, index=idx)
+        store.replace("159516", adjusted, asset_type="etf", market="cn")
+        ext = pd.Series([1.0, 1.0, 2.0, 4.0], index=pd.to_datetime(
+            ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]))
+
+        dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
+        dl._pro = FakePro(ext)
+        res = dl.repair_etf_adjust(codes=["159516"], sleep=0)
+
+        assert res["ok"] == 1
+        out = store.load("159516", asset_type="etf", market="cn")
+        assert out["close"].tolist() == pytest.approx([10.0, 10.0, 10.0])
+
+    def test_migrate_from_qfq(self, temp_market_dir):
+        """存量前复权（raw×factor/latest）一次性迁移为后复权（raw×factor）。"""
+        idx = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"])
+        qfq = pd.DataFrame({
+            "open": [5.0, 5.0, 5.0], "high": [5.0, 5.0, 5.0],
+            "low": [5.0, 5.0, 5.0], "close": [5.0, 5.0, 5.0],
+            "preclose": [5.0, 5.0, 5.0], "volume": [1, 1, 1],
+            "amount": [1, 1, 1], "pct_chg": [0.0, 0.0, 0.0],
+            "adj_factor": [1.0, 1.0, 2.0],
+        }, index=idx)
+        store.replace("159516", qfq, asset_type="etf", market="cn")
+        dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
+        dl._pro = None
+        res = dl.migrate_etf_to_hfq(codes=["159516"])
+        assert res["ok"] == 1
+        out = store.load("159516", asset_type="etf", market="cn")
+        assert out["close"].tolist() == pytest.approx([10.0, 10.0, 10.0])
+        assert out["adj_factor"].tolist() == pytest.approx([1.0, 1.0, 2.0])
 
 
 class TestTushareEmptyGuard:

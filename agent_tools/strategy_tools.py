@@ -45,6 +45,13 @@ def run_scan(date: str = None, strategies: list = None,
                               etf_whitelist=etf_whitelist)
         elapsed = time.time() - t0
 
+        # 策略按后复权计算，对外输出统一换算为原始价（执行层口径，docs/data.md 2.1）
+        try:
+            from data.price_adjust import convert_signals_to_raw
+            convert_signals_to_raw(signals, date=date)
+        except Exception as _e:
+            logger.debug(f"信号换算原始价失败: {_e}")
+
         return {
             "success": True,
             "signals": [

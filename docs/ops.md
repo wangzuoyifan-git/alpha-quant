@@ -111,9 +111,13 @@ python3 main.py update-hk-events                  # 更新港股分红事件（e
 python3 main.py update-hk-index                   # 更新港股主要指数（HSI/HSCEI/HSTECH；update-hk 已自动包含）
 python3 main.py update-cn-pcf                     # 补充 A 股 pcf_ttm（百度市现率）
 python3 main.py repair-etf-adj                    # 回填/刷新 ETF 后复权（修复份额折算断层；--codes 指定单只）
+python3 main.py repair-etf-adj --from-qfq         # 一次性迁移：把存量前复权 ETF 历史乘以最新因子转为后复权
+python3 main.py repair-hk-adj                     # 港股全量重抓后复权 hfq（保留估值列；--codes 指定单只）
+python3 main.py backfill-adj-factor               # 回填 A 股个股 adj_factor 列（按交易日批量，供执行层反算原始价）
 python3 main.py repair-kline --days 5              # 强制刷新最近5个自然日 A股K线（覆盖修复残缺/异常；--codes 可指定）
 python3 -m tools.clean_price_chain                 # 预检 A 股停牌残留行与复权断链（只读）
 python3 -m tools.clean_price_chain --apply         # 导出残留行+备份原文件后删除，并复检断链
+python3 -m tools.price_chain_precheck              # 每日预检（只告警不改数据）：断链 + 涨跌幅超板块上限
 python3 main.py repair-chain --dry-run             # 自动找出复权断链股票（close 环比与 pct_chg 不一致）
 python3 main.py repair-chain                       # 对断链股票按 Tushare hfq 全量重抓并整表替换
 python3 main.py repair-chain --codes 000430 920010 # 只修指定股票
@@ -125,8 +129,10 @@ python3 main.py update-fund --codes 510300 159915  # 指定 ETF 份额/净值/�
 python3 main.py update-all                        # 全域：A股/港股K线+估值、meta、fundamental、factor、macro、moneyflow、events、A股PCF、fund（耗时长）
 ```
 
-> ETF 后复权：`update`/`update-hk` 之外的存量修复用 `repair-etf-adj`；下载时自动按
-> Tushare `fund_adj` 最新因子缩放，最新价保持不变，历史份额折算断点消除。
+> ETF 后复权（2026-12-22 统一口径）：A 股/ETF/港股底层统一后复权，`hfq = raw × adj_factor`
+> （港股为 `raw × adj_factor + adj_cash`）。`repair-etf-adj --from-qfq` 用于存量前复权迁移；
+> 日常 `repair-etf-adj` 只对缺 `adj_factor` 的旧文件补后复权，已有后复权文件不缩放历史。
+> `update_daily.sh` 末尾的 `tools.price_chain_precheck` 只告警不判失败、不自动删数据。
 > 指数估值：`index_dailybasic` 仅覆盖主要宽基/规模指数（15 个），其余指数会跳过。
 > 资金流兜底：Tushare `moneyflow_mkt_dc/ind_dc` 无权限时，`update-moneyflow` 会自动
 > 切到 AKShare/东财（约 120 交易日窗口）；也可手动 `repair-moneyflow-ak` 补齐。
@@ -412,7 +418,9 @@ python3 main.py portfolio --file my_pf.json       # 指定持仓文件
 2. 策略认领（反向扫描信号最高分策略）
 3. ATR 兜底（无认领时）
 
-> **价格口径**：策略用 hfq 计算，展示换算回不复权（进场价用当前 hfq，不用成本推算，避免历史因子错位）。换算方式：用本地数据最新日期去 Tushare 拉同日不复权价算复权因子。
+> **价格口径**：策略/回测/因子用后复权 hfq 计算；扫描信号输出、推送、指令单、持仓与出场价位展示统一换算为原始价（现价）。
+> 换算用本地已存的 `adj_factor`/`adj_cash` 离线完成（`data/price_adjust.py`：`raw = close / adj_factor`；
+> 港股 `raw = (close − adj_cash) / adj_factor`），不再在展示时联网拉 Tushare。
 
 ### 持仓管理工具
 

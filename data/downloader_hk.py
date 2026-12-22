@@ -7,15 +7,16 @@
     从港股通成分列表下载；列表来源 东财（AKShare，重试）→ Tushare hk_hold 近似
     → 全市场降级，并保留已有缓存。
   - 数据源（重要：Tushare `hk_daily` 当前账号限频 1次/小时，不适合批量，故）
-      主 : AKShare `stock_hk_daily`（Sina 源，返回全历史、不复权、无显著限频）
-      备 : Tushare `hk_daily`（按日期范围增量拉取，但因每小时限频仅作兜底）
+      主 : AKShare `stock_hk_daily`（Sina 源，返回全历史、无显著限频；1.20.46 起更名 stock_hk_hist_sina）
+      不兜底 : Tushare `hk_daily_adj` 当前账号无权限，`hk_daily` 只有不复权，不能写入后复权序列
   - 港股通成分列表来源：AKShare `stock_hk_ggt_components_em`（东财），
     成功获取后缓存到 data/meta/hk_connect.json 供复用/权威信息表。
 
 单位说明（AKShare / Tushare hk_daily 口径已为股、元，直接存储）：
   volume : 股（直接存储，无需 ×100）
   amount : 元 HKD（直接存储，非千元）
-  close/preclose : 不复权（原始价；港股 pro_bar 复权接口/账号暂不可用）
+  close/preclose : 后复权 hfq = raw × adj_factor + adj_cash（新浪加法复权，docs/data.md 2.1）
+  原始价反算：raw = (close − adj_cash) / adj_factor（data/price_adjust.py）
 """
 import json
 import logging
@@ -118,6 +119,63 @@ def _log(msg: str):
 def _ts_code(code: str) -> str:
     """港股 5 位代码 → tushare ts_code（.HK 后缀）"""
     return f"{code}.HK"
+
+
+def _sina_hk(code: str, adjust: str) -> pd.DataFrame:
+    """新浪港股接口（经 ak_compat 解析旧名 stock_hk_daily）。
+
+    adjust: "" 原始价；"hfq-factor" 复权因子表（date, hfq_factor, cash）。
+    """
+    import akshare as ak
+    return ak.stock_hk_daily(symbol=code, adjust=adjust, period="daily")
+
+
+def _apply_hfq_adjust(raw_df: pd.DataFrame, factor_df: pd.DataFrame | None) -> pd.DataFrame:
+    """港股后复权（新浪加法模型）：price = raw × hfq_factor + cash。
+
+    - 因子表按「不晚于该交易日的最近一条记录」对齐（除权日非交易日也要前向填充）。
+    - 因子表缺失/为空视为不复权（factor=1, cash=0）。
+    - 输出列含 adj_factor / adj_cash，供执行层反算原始价；并基于全历史序列计算
+      preclose / pct_chg（调用方切片前已经算好，增量单日切片时首行不会为空）。
+    """
+    if raw_df is None or raw_df.empty:
+        return raw_df
+    out = raw_df.copy()
+    out["date"] = pd.to_datetime(out["date"])
+    out = out.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+    dates = pd.DatetimeIndex(out["date"])
+    n = len(out)
+    fac = pd.Series(1.0, index=dates)
+    cash = pd.Series(0.0, index=dates)
+    if (factor_df is not None and not factor_df.empty
+            and "date" in factor_df.columns and "hfq_factor" in factor_df.columns):
+        f = factor_df.copy()
+        f["date"] = pd.to_datetime(f["date"], errors="coerce")
+        f["hfq_factor"] = pd.to_numeric(f.get("hfq_factor"), errors="coerce")
+        if "cash" in f.columns:
+            f["cash"] = pd.to_numeric(f["cash"], errors="coerce").fillna(0.0)
+        else:
+            f["cash"] = 0.0
+        f = (f.dropna(subset=["date", "hfq_factor"])
+             .drop_duplicates(subset=["date"], keep="last")
+             .set_index("date").sort_index())
+        if not f.empty:
+            union = f.index.union(dates)
+            aligned = f.reindex(union).ffill().reindex(dates)
+            fac = aligned["hfq_factor"].astype(float)
+            cash = aligned["cash"].astype(float).fillna(0.0)
+            fac = fac.fillna(1.0)
+            cash = cash.where(fac.notna(), 0.0).fillna(0.0)
+    fac_arr = fac.to_numpy(dtype=float)
+    cash_arr = cash.to_numpy(dtype=float)
+    for col in ("open", "high", "low", "close"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce").to_numpy(dtype=float) * fac_arr + cash_arr
+    out["adj_factor"] = fac_arr
+    out["adj_cash"] = cash_arr
+    out["preclose"] = out["close"].shift(1)
+    out["pct_chg"] = out["close"].pct_change() * 100.0
+    return out
 
 
 def _bars(done, total, ok, fail, t0, prefix="港股"):
@@ -935,13 +993,9 @@ class HKDownloader:
                       force: bool = False) -> str:
         if start and end and start > end:
             return "skip"
-        # 主源：AKShare（Sina，全历史，无显著限频）。
-        # store.save 按 date 去重（保留已有 first），全历史重取是安全的增量方式。
+        # 主源：AKShare（Sina，全历史、后复权 hfq）。
+        # 不再回落 Tushare hk_daily（不复权）：hk_daily_adj 无权限，写进后复权序列会断链。
         df = self._download_stock_ak(code, start, end)
-        # 仅当主源异常（None）时才回落 Tushare；窗口内无新数据（空表）直接跳过，
-        # 避免每只都触发 hk_daily（限频 1 次/分钟）拖垮整轮
-        if df is None and self._pro is not None:
-            df = self._download_stock_ts(code, start, end)
         if df is None:
             return "fail"
         if df.empty:
@@ -989,21 +1043,30 @@ class HKDownloader:
     # ------------------------------------------------------------------
 
     def _download_stock_ak(self, code: str, start: str, end: str) -> pd.DataFrame | None:
-        """主源：AKShare Sina 全历史，按 [start,end] 截取。
+        """主源：AKShare Sina 全历史后复权，按 [start,end] 截取。
 
-        返回 None 表示抓取异常（可回落 Tushare）；返回空表表示窗口内无新数据（跳过）。
+        请求原始价 + 复权因子表（新浪加法模型：hfq = raw × factor + cash），
+        在全历史上计算 preclose/pct_chg 后再切片（增量单日时首行也有值）。
+        返回 None 表示抓取异常（按失败计数，下次重试）；返回空表表示窗口内无新数据（跳过）。
         """
         try:
-            import akshare as ak
-            df = ak.stock_hk_daily(symbol=code, adjust="")
-            df["date"] = pd.to_datetime(df["date"])
+            raw = _sina_hk(code, "")
+            if raw is None:
+                return None
+            if raw.empty:
+                return pd.DataFrame()
+            raw["date"] = pd.to_datetime(raw["date"])
+            try:
+                fac = _sina_hk(code, "hfq-factor")
+            except Exception as e:
+                logger.warning(f"AKShare hk hfq-factor {code} 失败: {e}")
+                return None
+            df = _apply_hfq_adjust(raw, fac)
             df = df[(df["date"] >= pd.Timestamp(start)) &
                     (df["date"] <= pd.Timestamp(end))]
             df = df.sort_values("date").reset_index(drop=True)
-            df["preclose"] = df["close"].shift(1)
-            df["pct_chg"] = df["close"].pct_change() * 100
             keep = ["date", "open", "high", "low", "close", "preclose",
-                    "volume", "amount", "pct_chg"]
+                    "volume", "amount", "pct_chg", "adj_factor", "adj_cash"]
             for col in keep:
                 if col not in df.columns:
                     df[col] = float("nan")
@@ -1011,6 +1074,47 @@ class HKDownloader:
         except Exception as e:
             logger.warning(f"AKShare hk_daily {code} 失败: {e}")
             return None
+
+    def repair_hk_adj(self, codes: list[str] | None = None,
+                      sleep: float = _SLEEP) -> dict:
+        """港股存量/全量重抓后复权 hfq（保留原文件里的 PE/PB/PCF 估值列）。
+
+        用于把早期不复权港股 K 线迁移到后复权口径（docs/data.md 2.1）。
+        """
+        codes = list(codes) if codes else store.list_codes("stock", market="hk")
+        res = {"ok": 0, "skip": 0, "fail": 0, "total": len(codes)}
+        end = _today()
+        for i, code in enumerate(codes):
+            try:
+                old = store.load(code, asset_type="stock", market="hk")
+                if old is None or old.empty:
+                    res["skip"] += 1
+                    continue
+                start = old.index.min().strftime("%Y-%m-%d")
+                new = self._download_stock_ak(code, start, end)
+                if new is None:
+                    res["fail"] += 1
+                    continue
+                if new.empty:
+                    res["skip"] += 1
+                    continue
+                new = new.copy()
+                new["date"] = pd.to_datetime(new["date"])
+                new = new.set_index("date").sort_index()
+                for col in _VALUATION_COLS:
+                    if col in old.columns:
+                        new[col] = old[col].reindex(new.index)
+                store.replace(code, new, asset_type="stock", market="hk")
+                res["ok"] += 1
+            except Exception as e:
+                logger.warning(f"港股复权重抓 {code} 失败: {e}")
+                res["fail"] += 1
+            if (i + 1) % 100 == 0 or i + 1 == len(codes):
+                _log(f"  港股后复权重抓进度 {i+1}/{len(codes)}: "
+                     f"成功={res['ok']} 跳过={res['skip']} 失败={res['fail']}")
+            if sleep:
+                time.sleep(sleep)
+        return res
 
     # ------------------------------------------------------------------
     # 上市日期索引
