@@ -330,6 +330,48 @@ class TushareKlineDownloader:
         self._save_ipo_dates()
         return self._print_stats(total_result)
 
+    def refetch_full(self, codes: list[str], start: str = DEFAULT_START,
+                     end: str | None = None) -> dict:
+        """对指定股票按 Tushare hfq 全量重抓，并整表替换本地文件。
+
+        用于修复复权断链（除权后历史价未随新因子缩放、北交所代码切换导致因子
+        口径变更等）：pro_bar(adj='hfq') 每次按当前最新复权因子返回整个区间，
+        整表替换可把新旧口径统一。返回 {"ok","fail","failed","total"}。
+        """
+        codes = [str(c) for c in (codes or [])]
+        requested_end = end or _today()
+        end = self._settled_end(requested_end)
+        sd, ed = _to_ts_date(start), _to_ts_date(end)
+        res = {"ok": 0, "fail": 0, "failed": [], "total": len(codes)}
+        for i, code in enumerate(codes):
+            try:
+                df = self._download_stock(_ts_code(code), code, sd, ed)
+                if df is None or df.empty:
+                    res["fail"] += 1
+                    res["failed"].append(code)
+                else:
+                    # Tushare 接口不返回历史 is_st（下载器恒置 "0"），整表替换前保留本地已有的 ST 标记
+                    try:
+                        old = store.load(code, asset_type="stock", market="cn")
+                        if old is not None and "is_st" in old.columns and "is_st" in df.columns:
+                            old_st = old.index[old["is_st"].astype(str) == "1"]
+                            if len(old_st):
+                                df = df.copy()
+                                df["is_st"] = df["is_st"].astype(str)
+                                df.loc[pd.to_datetime(df["date"]).isin(old_st), "is_st"] = "1"
+                    except Exception as e:
+                        logger.debug(f"refetch_full {code} 保留 is_st 失败（忽略）: {e}")
+                    store.replace(code, df, asset_type="stock", market="cn")
+                    res["ok"] += 1
+            except Exception as e:
+                logger.warning(f"refetch_full {code} 失败: {e}")
+                res["fail"] += 1
+                res["failed"].append(code)
+            if (i + 1) % 20 == 0 or i + 1 == len(codes):
+                _log(f"  refetch_full 进度 {i+1}/{len(codes)}: 成功={res['ok']} 失败={res['fail']}")
+            time.sleep(_SLEEP)
+        return res
+
     # ------------------------------------------------------------------
     # 证券列表（tushare stock_basic）
     # ------------------------------------------------------------------

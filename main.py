@@ -1228,6 +1228,50 @@ def cmd_repair_kline(days: int = 5, types: list | None = None,
     _check_bulk_result("K线近期数据刷新", result)
 
 
+def cmd_repair_chain(codes: list | None = None, start: str = "2024-01-02",
+                     dry_run: bool = False):
+    """修复复权断链：找出 close 环比与 pct_chg 不一致的股票，按 Tushare hfq 全量重抓。
+
+    断链检测见 data.quality.find_broken_chain；修复规则见 docs/data.md 2.1。
+    """
+    import data.store as store
+    from data.quality import find_broken_chain
+
+    if not codes:
+        broken = []
+        all_codes = store.list_codes("stock", market="cn")
+        for i, code in enumerate(all_codes):
+            df = store.load(code, asset_type="stock", market="cn")
+            if df is not None and not df.empty and len(find_broken_chain(df)):
+                broken.append(code)
+            if (i + 1) % 1000 == 0:
+                print(f"  断链扫描进度 {i+1}/{len(all_codes)}，已发现 {len(broken)} 只", flush=True)
+        codes = broken
+    if not codes:
+        print("未发现复权断链股票，无需重抓")
+        return
+    head = " ".join(codes[:20]) + (" ..." if len(codes) > 20 else "")
+    print(f"复权断链股票 {len(codes)} 只: {head}")
+    if dry_run:
+        print("dry-run：未重抓（去掉 --dry-run 执行修复）")
+        return
+    dl = _build_tushare_downloader()
+    if dl is None:
+        return
+    res = dl.refetch_full(codes, start=start)
+    print(f"复权断链重抓完成: 成功={res['ok']} 失败={res['fail']} 合计={res['total']}")
+    if res["failed"]:
+        print(f"  失败代码: {' '.join(res['failed'][:30])}")
+    remain = []
+    for code in codes:
+        df = store.load(code, asset_type="stock", market="cn")
+        if df is not None and not df.empty and len(find_broken_chain(df)):
+            remain.append(code)
+    print(f"复检: 仍断链 {len(remain)} 只" + (f": {' '.join(remain[:20])}" if remain else ""))
+    if res["fail"] or remain:
+        print("[注意] 仍有未修复项，可重跑本命令或检查失败代码")
+
+
 def cmd_update_index_valuation(codes: list | None = None,
                                start: str | None = None,
                                end: str | None = None):
@@ -2687,6 +2731,8 @@ if __name__ == "__main__":
   python main.py update-cn-pcf                # 补充 A 股 pcf_ttm（百度市现率）
   python main.py repair-etf-adj               # 回填 ETF 后复权（修复份额折算断层）
   python main.py repair-kline --days 5        # 强制刷新最近5日K线（覆盖修复残缺/异常）
+  python main.py repair-chain                 # 修复复权断链：断链股票按 Tushare hfq 全量重抓
+  python main.py repair-chain --dry-run       # 只列出断链股票，不重抓
   python main.py update-index-valuation       # 回填指数 PE_TTM/PB
   python main.py inspect kline 00700 --market hk   # 直查港股K线
   python main.py update-all                            # 更新所有域（A股/港股/估值/events，耗时较长）
@@ -3096,6 +3142,16 @@ if __name__ == "__main__":
     p_rep_k.add_argument("--codes", nargs="*", default=None,
                          help="指定代码（默认全部）")
 
+    # repair-chain（复权断链修复：断链股票按 Tushare hfq 全量重抓）
+    p_rep_chain = sub.add_parser("repair-chain",
+                                 help="修复复权断链：close 环比与 pct_chg 不一致的股票按 Tushare hfq 全量重抓")
+    p_rep_chain.add_argument("--codes", nargs="*", default=None,
+                             help="指定股票代码（默认自动检测全部断链股票）")
+    p_rep_chain.add_argument("--start", default="2024-01-02",
+                             help="重抓起始日期（默认 2024-01-02）")
+    p_rep_chain.add_argument("--dry-run", action="store_true",
+                             help="只列出断链股票，不重抓")
+
     # update-index-valuation（指数 PE/PB 回填）
     p_idx_val = sub.add_parser("update-index-valuation",
                                help="回填指数 PE_TTM/PB（Tushare index_dailybasic）")
@@ -3372,6 +3428,8 @@ if __name__ == "__main__":
         cmd_repair_etf_adj(codes=args.codes)
     elif args.command == "repair-kline":
         cmd_repair_kline(days=args.days, types=args.types, codes=args.codes)
+    elif args.command == "repair-chain":
+        cmd_repair_chain(codes=args.codes, start=args.start, dry_run=args.dry_run)
     elif args.command == "update-index-valuation":
         cmd_update_index_valuation(codes=args.codes, start=args.start, end=args.end)
     elif args.command == "update-hk-index":

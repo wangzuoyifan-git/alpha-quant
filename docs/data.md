@@ -147,6 +147,32 @@ A股字段：`open, high, low, close, preclose, volume, amount, turn, trade_stat
   此前 `deep_value` 策略读取 `dv_ratio` 但 K 线中没有该列，股息率过滤从未生效；市值是因子中性化的前提。
   存量数据用 `python main.py backfill-valuation` 回填（只补空值，不覆盖已有数据；重复执行安全）。
 
+**停牌行情不保留行（2026-12-22 清理，硬规则）**
+
+- A 股个股文件只保留**有成交的交易日**：停牌日整行缺失，不得保留 `trade_status="0"` 的占位行。
+  2026-06-16 前的 BaoStock 存量曾遗留 4610 行（762 只，2024-01-02~2026-06-03）：
+  价格为旧值、成交量为空、`pct_chg` 为空，而**次日 `pct_chg` 按真实前收计算**，
+  导致 `close` 环比与 `pct_chg` 不一致，污染 `rev_1` / `mom_20` / `vol_20` 等因子。
+- `trade_status` 列保留，但正常情况下全为 `"1"`；`is_st` 同理仅表达历史标记。
+- 存量清理：`python -m tools.clean_price_chain --apply`（先导出被删行 CSV 与原始文件备份，再删除并复检）。
+  检查函数在 `data/quality.py`：`find_suspension_rows` / `drop_suspension_rows`。
+- `research/panel.load_panel` 仍会对 `close/high/low` 做 `ffill`（矩阵对齐与停牌期持仓收益需要），
+  **但因子评估与选股以成交额 `amount >= 门槛` 掩码剔除停牌日**；停牌残留行会绕过这个掩码
+  （`amount` 为 NaN 经 `fillna(0)` 实际被掩码，但价格污染会传给下一天的真实交易行），因此必须在源头上删除。
+
+**复权链一致性校验（2026-12-22 新增）**
+
+- 不变式（后复权序列）：`(close[t] / close[t-1] - 1) × 100 ≈ pct_chg[t]`，允许 0.5pp 容差。
+  不成立即说明 `close` 与 `pct_chg` 不在同一复权口径（因子断链）。检测：`data.quality.find_broken_chain(df)`。
+- 清理残留行后仍存在断链时，对断链股票用 Tushare `pro_bar(adj='hfq')` 自 2024-01-02 **全量重抓并整表替换**：
+  `python main.py repair-chain`（默认自动找出断链股票，`--codes` 指定，`--dry-run` 只列清单）。
+  2026-12-22 首次清理：断链 264 行、245 只，其中 196 行为 2026-11-24 北交所 920 系列复权口径变更，
+  其余为除权后历史价未随新因子缩放。`refetch_full` 整表替换前会保留本地已有的 `is_st="1"` 标记
+  （Tushare 接口不回传历史 ST，下载器恒置 "0"）。
+- 单日涨跌幅异常校验按板块分档，不用统一的 ±11%：`data.quality.price_limit_pct(code, is_st)` —
+  主板 10%、创业板/科创板 20%、北交所 30%、主板 ST 5%，另加 0.5pp 容差。
+  新股上市首日、复牌首日等无涨跌幅限制的交易日仍会被标记，需要人工溯源（不自动删除）。
+
 指数/ETF字段：`open, high, low, close, preclose, volume, amount, pct_chg`
 
 港股字段（`market="hk"`）：`open, high, low, close, preclose, volume, amount, pct_chg, pe_ttm, pb_mrq, pcf_ttm`

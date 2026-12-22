@@ -12,11 +12,69 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 
-def check_price_anomaly(df: pd.DataFrame, code: str) -> List[Dict]:
-    """
-    DR2-01：单日涨跌幅超 ±20% 且无停牌标记 → 异常告警。
+def price_limit_pct(code: str, is_st: bool = False) -> float:
+    """单日涨跌幅上限（%）：主板 10、创业板/科创板 20、北交所 30、主板 ST 5。
 
-    返回异常记录列表 [{code, date, pct_chg, is_halt}]
+    只用于「超限即异常」的启发式校验；新股上市首日、复牌首日等无涨跌幅限制的
+    交易日仍会被标记，需人工溯源，不自动删除。
+    """
+    c = str(code).split(".")[0]
+    if c[:1] in ("4", "8") or c[:2] == "92":
+        return 30.0
+    if c[:3] in ("300", "301", "688", "689"):
+        return 20.0
+    return 5.0 if is_st else 10.0
+
+
+def find_suspension_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """trade_status == "0" 的停牌占位行（A 股个股不应保留，见 docs/data.md 2.1）。"""
+    if df is None or df.empty or "trade_status" not in df.columns:
+        return df.iloc[0:0] if df is not None else pd.DataFrame()
+    return df[df["trade_status"].astype(str) == "0"]
+
+
+def drop_suspension_rows(df: pd.DataFrame):
+    """返回 (去掉停牌占位行的副本, 被去掉的行)；不修改入参。"""
+    rem = find_suspension_rows(df)
+    keep = df.drop(index=rem.index)
+    return keep, rem
+
+
+_BROKEN_COLS = ["prev_close", "close", "calc_ret", "pct_chg", "dev"]
+
+
+def find_broken_chain(df: pd.DataFrame, tol: float = 0.5) -> pd.DataFrame:
+    """复权链一致性：|(close/prev_close-1)*100 - pct_chg| > tol 的行（tol 单位百分点）。
+
+    先剔除 trade_status="0" 的残留行（不是真实成交）。返回 DataFrame（index=日期），
+    列 prev_close / close / calc_ret(%) / pct_chg(%) / dev(pp)。
+    """
+    if df is None or df.empty or len(df) < 2:
+        return pd.DataFrame(columns=_BROKEN_COLS)
+    if "close" not in df.columns or "pct_chg" not in df.columns:
+        return pd.DataFrame(columns=_BROKEN_COLS)
+    d = df.drop(index=find_suspension_rows(df).index).sort_index()
+    if len(d) < 2:
+        return pd.DataFrame(columns=_BROKEN_COLS)
+    close = pd.to_numeric(d["close"], errors="coerce")
+    pct = pd.to_numeric(d["pct_chg"], errors="coerce")
+    prev = close.shift(1)
+    calc = (close / prev - 1) * 100
+    dev = (calc - pct).abs()
+    mask = pct.notna() & calc.notna() & (dev > tol)
+    return pd.DataFrame({
+        "prev_close": prev[mask], "close": close[mask], "calc_ret": calc[mask],
+        "pct_chg": pct[mask], "dev": dev[mask],
+    })
+
+
+def check_price_anomaly(df: pd.DataFrame, code: str,
+                        tol: float = 0.5) -> List[Dict]:
+    """
+    DR2-01：单日涨跌幅超过所在板块涨跌幅上限（+容差）且非停牌行 → 异常告警。
+
+    上限按 price_limit_pct 分档（旧的统一 ±20% 会漏掉主板异常、误报创业板/科创板/北交所正常涨跌停）。
+    返回异常记录列表 [{code, date, pct_chg, limit, is_halt}]
     """
     anomalies = []
     if df is None or df.empty or len(df) < 2:
@@ -30,13 +88,18 @@ def check_price_anomaly(df: pd.DataFrame, code: str) -> List[Dict]:
     for idx, row in df.iterrows():
         pct = float(row["pct_chg"]) if pd.notna(row["pct_chg"]) else 0
         trade_status = str(row.get("trade_status", "1"))
-        if abs(pct) > 20 and trade_status != "0":
+        if trade_status == "0":
+            continue
+        is_st = str(row.get("is_st", "0")) in ("1", "1.0", "True", "true")
+        limit = price_limit_pct(code, is_st=is_st)
+        if abs(pct) > limit + tol:
             date_str = str(idx) if isinstance(idx, pd.Timestamp) else str(row.get("date", idx))
             anomalies.append({
                 "code": code,
                 "date": date_str[:10],
                 "pct_chg": round(pct, 2),
-                "is_halt": trade_status == "0",
+                "limit": limit,
+                "is_halt": False,
             })
     return anomalies
 

@@ -112,6 +112,11 @@ python3 main.py update-hk-index                   # 更新港股主要指数（H
 python3 main.py update-cn-pcf                     # 补充 A 股 pcf_ttm（百度市现率）
 python3 main.py repair-etf-adj                    # 回填/刷新 ETF 后复权（修复份额折算断层；--codes 指定单只）
 python3 main.py repair-kline --days 5              # 强制刷新最近5个自然日 A股K线（覆盖修复残缺/异常；--codes 可指定）
+python3 -m tools.clean_price_chain                 # 预检 A 股停牌残留行与复权断链（只读）
+python3 -m tools.clean_price_chain --apply         # 导出残留行+备份原文件后删除，并复检断链
+python3 main.py repair-chain --dry-run             # 自动找出复权断链股票（close 环比与 pct_chg 不一致）
+python3 main.py repair-chain                       # 对断链股票按 Tushare hfq 全量重抓并整表替换
+python3 main.py repair-chain --codes 000430 920010 # 只修指定股票
 python3 main.py update-index-valuation            # 回填主要宽基指数 PE_TTM/PB（--codes 可指定）
 python3 main.py update-fund                       # Phase2：ETF 列表 + ETF→指数映射
 python3 main.py update-fund --codes 510300 159915  # 指定 ETF 份额/净值/指数权重
