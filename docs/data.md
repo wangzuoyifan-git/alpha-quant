@@ -191,6 +191,10 @@ A股字段：`open, high, low, close, preclose, volume, amount, turn, trade_stat
 - ETF 存量历史曾按「`price × factor / latest`」存成前复权（最新价保持原始价），2026-12-22 一次性迁移为
   `price × factor`（`python main.py repair-etf-adj --from-qfq`），迁移后最新价 = 原始价 × 最新因子。
   增量更新直接取 `price × factor`，不再随最新因子缩放历史。
+  迁移带防呆（避免重复缩放）：已迁移代码记入 `data/meta/etf_hfq_migration.json`，重跑直接跳过；
+  不在标记内的文件先用 Tushare `fund_daily` 原始价核对 `close/adj_factor`——一致判已后复权跳过、
+  不一致才迁移、取不到原始价则不缩放（计入 `unknown`，确认是旧文件后用 `--codes X --force` 单独处理）；
+  `--force` 仅在明确知道文件仍是前复权时使用。
 - 港股复权取 AKShare 新浪 `stock_hk_hist_sina(adjust='hfq-factor')`，按「不晚于交易日的最近一条记录」
   对齐（除权日非交易日也要前向填充）。Tushare `hk_daily_adj` 当前账号无权限，因此**新浪抓取失败时
   不再回落不复权的 Tushare `hk_daily`**（会把原始价写进复权序列造成断链），按失败处理、下次重试。

@@ -130,7 +130,9 @@ python3 main.py update-all                        # 全域：A股/港股K线+估
 ```
 
 > ETF 后复权（2026-12-22 统一口径）：A 股/ETF/港股底层统一后复权，`hfq = raw × adj_factor`
-> （港股为 `raw × adj_factor + adj_cash`）。`repair-etf-adj --from-qfq` 用于存量前复权迁移；
+> （港股为 `raw × adj_factor + adj_cash`）。`repair-etf-adj --from-qfq` 用于存量前复权迁移，
+> 带防呆：已迁移代码记入 `data/meta/etf_hfq_migration.json` 重跑跳过，未记录的先用 Tushare
+> `fund_daily` 原始价核对 `close/adj_factor`（一致跳过、不一致迁移、取不到则不缩放）；
 > 日常 `repair-etf-adj` 只对缺 `adj_factor` 的旧文件补后复权，已有后复权文件不缩放历史。
 > `update_daily.sh` 末尾的 `tools.price_chain_precheck` 只告警不判失败、不自动删数据。
 > 指数估值：`index_dailybasic` 仅覆盖主要宽基/规模指数（15 个），其余指数会跳过。

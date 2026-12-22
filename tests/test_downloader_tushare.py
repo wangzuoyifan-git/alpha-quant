@@ -171,12 +171,100 @@ class TestRepairEtf:
         }, index=idx)
         store.replace("159516", qfq, asset_type="etf", market="cn")
         dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
-        dl._pro = None
+
+        class _Pro:
+            def fund_daily(self, ts_code=None, trade_date=None):
+                return pd.DataFrame({"close": [5.0]})  # 原始价 5 → 确认仍是前复权
+
+        dl._pro = _Pro()
         res = dl.migrate_etf_to_hfq(codes=["159516"])
         assert res["ok"] == 1
         out = store.load("159516", asset_type="etf", market="cn")
         assert out["close"].tolist() == pytest.approx([10.0, 10.0, 10.0])
         assert out["adj_factor"].tolist() == pytest.approx([1.0, 1.0, 2.0])
+
+
+class TestMigrateEtfGuard:
+    """ETF 前复权→后复权迁移防呆：重跑不二次缩放（marker + 原始价核对）。"""
+
+    @staticmethod
+    def _write_etf(close_val):
+        idx = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"])
+        df = pd.DataFrame({
+            "open": [close_val] * 3, "high": [close_val] * 3,
+            "low": [close_val] * 3, "close": [close_val] * 3,
+            "preclose": [close_val] * 3, "volume": [1, 1, 1],
+            "amount": [1, 1, 1], "pct_chg": [0.0, 0.0, 0.0],
+            "adj_factor": [1.0, 1.0, 2.0],
+        }, index=idx)
+        store.replace("159516", df, asset_type="etf", market="cn")
+
+    class FundDailyPro:
+        """只提供 fund_daily(原始价) 的最小 pro。"""
+
+        def __init__(self, raw_close=5.0):
+            self.raw_close = raw_close
+            self.calls = []
+
+        def fund_daily(self, ts_code=None, trade_date=None):
+            self.calls.append((ts_code, trade_date))
+            return pd.DataFrame({"ts_code": [ts_code], "trade_date": [trade_date],
+                                 "close": [self.raw_close]})
+
+    def test_marker_skips_second_run(self, temp_market_dir):
+        self._write_etf(5.0)  # 前复权（未迁移）
+        dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
+        dl._pro = self.FundDailyPro(raw_close=5.0)
+        res1 = dl.migrate_etf_to_hfq(codes=["159516"])
+        assert res1["ok"] == 1 and res1["already"] == 0
+        assert store.load("159516", asset_type="etf", market="cn")["close"].tolist() == pytest.approx([10.0] * 3)
+
+        res2 = dl.migrate_etf_to_hfq(codes=["159516"])
+        assert res2["ok"] == 0 and res2["already"] == 1
+        out = store.load("159516", asset_type="etf", market="cn")
+        assert out["close"].tolist() == pytest.approx([10.0] * 3)  # 未被二次缩放成 20
+
+        marker = temp_market_dir.parent / "meta" / "etf_hfq_migration.json"
+        assert marker.exists() and "159516" in marker.read_text(encoding="utf-8")
+
+    def test_already_hfq_detected_by_raw_price_check(self, temp_market_dir):
+        self._write_etf(10.0)  # 后复权：close/factor = 5 == 原始价 5
+        dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
+        dl._pro = self.FundDailyPro(raw_close=5.0)
+        res = dl.migrate_etf_to_hfq(codes=["159516"])
+        assert res["ok"] == 0 and res["already"] == 1
+        assert len(dl._pro.calls) == 1 and dl._pro.calls[0][1] == "20260107"
+        out = store.load("159516", asset_type="etf", market="cn")
+        assert out["close"].tolist() == pytest.approx([10.0] * 3)
+
+    def test_qfq_file_still_migrated_after_raw_price_check(self, temp_market_dir):
+        self._write_etf(5.0)  # 前复权：close/factor = 2.5 != 原始价 5
+        dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
+        dl._pro = self.FundDailyPro(raw_close=5.0)
+        res = dl.migrate_etf_to_hfq(codes=["159516"])
+        assert res["ok"] == 1 and res["already"] == 0
+        out = store.load("159516", asset_type="etf", market="cn")
+        assert out["close"].tolist() == pytest.approx([10.0] * 3)
+
+    def test_unknown_when_no_source_price_is_not_scaled(self, temp_market_dir):
+        """取不到原始价时宁可漏迁不可重迁：不缩放，计入 unknown。"""
+        self._write_etf(5.0)
+        dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
+        dl._pro = None
+        res = dl.migrate_etf_to_hfq(codes=["159516"])
+        assert res["ok"] == 0 and res["unknown"] == 1
+        assert res["unknown_codes"] == ["159516"]
+        assert store.load("159516", asset_type="etf", market="cn")["close"].tolist() == pytest.approx([5.0] * 3)
+
+    def test_force_ignores_guard(self, temp_market_dir):
+        self._write_etf(5.0)
+        dl = TushareKlineDownloader.__new__(TushareKlineDownloader)
+        dl._pro = None
+        res1 = dl.migrate_etf_to_hfq(codes=["159516"], force=True)
+        assert res1["ok"] == 1 and res1["already"] == 0
+        res = dl.migrate_etf_to_hfq(codes=["159516"], force=True)
+        assert res["ok"] == 1 and res["already"] == 0
+        assert store.load("159516", asset_type="etf", market="cn")["close"].tolist() == pytest.approx([20.0] * 3)
 
 
 class TestTushareEmptyGuard:

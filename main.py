@@ -1215,18 +1215,29 @@ def _build_tushare_downloader():
     return TushareKlineDownloader(ts.pro_api(token, timeout=20))
 
 
-def cmd_repair_etf_adj(codes: list | None = None, from_qfq: bool = False):
+def cmd_repair_etf_adj(codes: list | None = None, from_qfq: bool = False,
+                       force: bool = False):
     """回填/刷新 ETF 后复权（基于 Tushare fund_adj）。
 
     from_qfq=True 时执行一次性迁移：把旧的前复权 ETF 文件（price × factor / latest）
-    整体乘以最新因子改为后复权（docs/data.md 2.1）。不可重复执行。
+    整体乘以最新因子改为后复权（docs/data.md 2.1）。带防呆：已迁移代码记入
+    data/meta/etf_hfq_migration.json，重跑自动跳过，并与 Tushare 原始价核对；
+    force=True 才会忽略防呆强制执行。
     """
     dl = _build_tushare_downloader()
     if dl is None:
         return
     if from_qfq:
-        result = dl.migrate_etf_to_hfq(codes=codes)
-        print(f"ETF 前复权→后复权迁移完成: {result}")
+        result = dl.migrate_etf_to_hfq(codes=codes, force=force)
+        print(f"ETF 前复权→后复权迁移完成: 成功={result.get('ok', 0)} "
+              f"已是后复权跳过={result.get('already', 0)} "
+              f"无法判定={result.get('unknown', 0)} 跳过={result.get('skip', 0)} "
+              f"失败={result.get('fail', 0)} 合计={result.get('total', 0)}")
+        if result.get("unknown_codes"):
+            print(f"  无法核对原始价（本次未改动）: "
+                  f"{' '.join(result['unknown_codes'][:20])}"
+                  f"{' ...' if len(result['unknown_codes']) > 20 else ''}")
+            print("  若确认这些代码仍是旧前复权文件，用 --codes <代码> --force 单独处理")
     else:
         result = dl.repair_etf_adjust(codes=codes)
         print(f"ETF 复权修复完成: {result}")
@@ -3191,7 +3202,10 @@ if __name__ == "__main__":
     p_rep_etf.add_argument("--codes", nargs="*", default=None,
                            help="指定 ETF 代码（默认全市场）")
     p_rep_etf.add_argument("--from-qfq", action="store_true",
-                           help="一次性迁移：把存量前复权 ETF 文件整体改为后复权（不可重复执行）")
+                           help="一次性迁移：把存量前复权 ETF 文件整体改为后复权"
+                                "（带防呆：已迁移代码会跳过，重复执行不会二次缩放）")
+    p_rep_etf.add_argument("--force", action="store_true",
+                           help="配合 --from-qfq：忽略迁移标记与原始价核对，强制执行（慎用）")
 
     # repair-hk-adj（港股后复权重抓）
     p_rep_hk = sub.add_parser("repair-hk-adj",
@@ -3502,7 +3516,8 @@ if __name__ == "__main__":
     elif args.command == "update-cn-pcf":
         cmd_update_cn_pcf(codes=args.codes)
     elif args.command == "repair-etf-adj":
-        cmd_repair_etf_adj(codes=args.codes, from_qfq=args.from_qfq)
+        cmd_repair_etf_adj(codes=args.codes, from_qfq=args.from_qfq,
+                           force=args.force)
     elif args.command == "repair-hk-adj":
         cmd_repair_hk_adj(codes=args.codes)
     elif args.command == "backfill-adj-factor":

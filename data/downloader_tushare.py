@@ -112,6 +112,35 @@ def _rescale_price_cols(df: pd.DataFrame, ratio: float) -> pd.DataFrame:
     return out
 
 
+def _load_etf_marker() -> dict:
+    """读取 ETF 后复权迁移标记（data/meta/etf_hfq_migration.json）。
+
+    结构：{"migrated": {"159516": "2026-12-22", ...}}。缺失或损坏时返回空结构。
+    """
+    import json
+    try:
+        p = store.BASE_DIR.parent / "meta" / "etf_hfq_migration.json"
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("migrated", {})
+                return data
+    except Exception as e:
+        logger.debug(f"读取 ETF 迁移标记失败: {e}")
+    return {"migrated": {}}
+
+
+def _save_etf_marker(marker: dict) -> None:
+    import json
+    try:
+        p = store.BASE_DIR.parent / "meta" / "etf_hfq_migration.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(marker, ensure_ascii=False, indent=1, sort_keys=True),
+                     encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"写入 ETF 迁移标记失败: {e}")
+
+
 def _log(msg: str):
     ts = datetime.now().strftime("%H:%M:%S")
     print(f"[{ts}] {msg}", flush=True)
@@ -948,14 +977,72 @@ class TushareKlineDownloader:
                 time.sleep(sleep)
         return result
 
-    def migrate_etf_to_hfq(self, codes: list[str] | None = None) -> dict:
+    def _etf_latest_raw_close(self, code: str, date_str: str):
+        """Tushare fund_daily 指定日的不复权收盘价（迁移防呆校验用）；不可用返回 None。"""
+        pro = getattr(self, "_pro", None)
+        if pro is None:
+            return None
+        try:
+            df = pro.fund_daily(ts_code=_etf_ts_code(code), trade_date=date_str)
+        except Exception as e:
+            logger.debug(f"fund_daily 校验 {code}@{date_str} 失败: {e}")
+            return None
+        if df is None or df.empty or "close" not in df.columns:
+            return None
+        try:
+            v = float(df["close"].iloc[0])
+        except (TypeError, ValueError):
+            return None
+        return v if v > 0 else None
+
+    def _etf_already_hfq(self, code: str, df: pd.DataFrame):
+        """判定 ETF 文件是否已是后复权：close/adj_factor 是否等于 Tushare 原始价。
+
+        返回 True=已是后复权（不应再缩放）、False=仍是前复权（需要迁移）、
+        None=无法判定（无 Tushare 或取不到原始价）。
+        """
+        if df is None or df.empty or "adj_factor" not in df.columns:
+            return None
+        d = df.dropna(subset=["close", "adj_factor"])
+        if d.empty:
+            return None
+        last = d.iloc[-1]
+        try:
+            close = float(last["close"])
+            factor = float(last["adj_factor"])
+            date_str = pd.Timestamp(d.index.max()).strftime("%Y%m%d")
+        except Exception:
+            return None
+        if close <= 0 or factor <= 0:
+            return None
+        raw_src = self._etf_latest_raw_close(code, date_str)
+        if raw_src is None:
+            return None
+        # 后复权：close/factor == 原始价；前复权（未迁移）：close/factor == 原始价/latest
+        return abs((close / factor) / raw_src - 1.0) <= 0.01
+
+    def migrate_etf_to_hfq(self, codes: list[str] | None = None,
+                           force: bool = False) -> dict:
         """一次性迁移：存量前复权 ETF（price × factor / latest）→ 后复权（price × factor）。
 
         旧文件价格 = raw × f / latest，乘以文件自身最后一行因子（latest）即得 raw × f。
-        已有后复权文件（最新价 = 原始价 × 最新因子）不可重复执行；调用方只应运行一次。
+
+        防呆（不可重复缩放，宁可漏迁不可重迁）：
+          1. 迁移完成后在 data/meta/etf_hfq_migration.json 记录已迁移代码，重跑直接跳过；
+          2. 不在记录里的文件，先用 Tushare fund_daily 最新原始价核对 close/adj_factor：
+             一致 → 判为已后复权，跳过并记入 marker；
+             不一致 → 确认仍是前复权，执行迁移；
+             取不到原始价 → 无法判定，本次不缩放（计入 unknown 并提示），
+             确认该代码是旧前复权文件后用 --codes X --force 单独处理。
+          force=True 时忽略以上保护，仅确定文件仍是前复权时使用。
+        返回 {"ok","skip","already","unknown","fail","total","unknown_codes"}。
         """
         codes = codes or store.list_codes("etf", market="cn")
-        result = {"ok": 0, "skip": 0, "fail": 0, "total": len(codes)}
+        marker = _load_etf_marker()
+        migrated = marker.setdefault("migrated", {})
+        result = {"ok": 0, "skip": 0, "already": 0, "unknown": 0, "fail": 0,
+                  "total": len(codes), "unknown_codes": []}
+        dirty = False
         for i, code in enumerate(codes):
             try:
                 df = store.load(code, asset_type="etf", market="cn")
@@ -965,19 +1052,42 @@ class TushareKlineDownloader:
                 if "adj_factor" not in df.columns or not df["adj_factor"].notna().any():
                     result["skip"] += 1
                     continue
+                if not force:
+                    if str(code) in migrated:
+                        result["already"] += 1
+                        continue
+                    verdict = self._etf_already_hfq(code, df)
+                    if verdict is True:
+                        migrated[str(code)] = _today()
+                        result["already"] += 1
+                        dirty = True
+                        continue
+                    if verdict is None:
+                        result["unknown"] += 1
+                        if len(result["unknown_codes"]) < 50:
+                            result["unknown_codes"].append(str(code))
+                        continue
                 latest = float(df["adj_factor"].dropna().iloc[-1])
                 if not latest or latest <= 0:
                     result["skip"] += 1
                     continue
                 df = _rescale_price_cols(df, latest)
                 store.replace(code, df, asset_type="etf", market="cn")
+                migrated[str(code)] = _today()
                 result["ok"] += 1
+                dirty = True
             except Exception as e:
                 logger.warning(f"ETF 前复权迁移 {code} 失败: {e}")
                 result["fail"] += 1
             if (i + 1) % 500 == 0 or i + 1 == len(codes):
                 _log(f"  ETF 前复权→后复权迁移进度 {i+1}/{len(codes)}: "
-                     f"成功={result['ok']} 跳过={result['skip']} 失败={result['fail']}")
+                     f"成功={result['ok']} 已是后复权跳过={result['already']} "
+                     f"无法判定={result['unknown']} 跳过={result['skip']} "
+                     f"失败={result['fail']}")
+            if dirty and (i + 1) % 100 == 0:
+                _save_etf_marker(marker)
+        if dirty:
+            _save_etf_marker(marker)
         return result
 
     def update_index_valuation(self, codes: list[str] | None = None,
